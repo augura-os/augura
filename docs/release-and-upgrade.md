@@ -1,0 +1,110 @@
+# 固定版本发行、升级与恢复
+
+## 发行原则
+
+- 公开发行必须来自明确语义化 tag。
+- `latest` 只用于开发便利，不是用户安装或升级通道。
+- 安装器不再从 `main` 裸取部署文件。
+- 每次发行生成 `release-manifest.json`、`release.env`、固定 `docker-compose.release.yml` 和 `SHA256SUMS`。
+- 清单记录组件版本、镜像 digest、Alembic head、升级范围、部署文件哈希和签名状态。
+- 本地修改的部署文件不得被静默覆盖；升级必须显式触发。
+
+## 生成器
+
+```powershell
+python apps/api/scripts/build_release.py --root . --output <发行输出目录> --version vX.Y.Z --image <固定镜像@digest>
+```
+
+生成器要求：
+
+- tag 与 `apps/api/app/version.py` 的 `APP_VERSION` 一致。
+- API/Web、PostgreSQL、Neo4j、MinIO/mc 都有固定 digest。
+- 不接受 `latest`、缺失 digest、重复资产或版本不一致。
+- 渲染 Compose 时移除开发 `build` 块，只保留固定镜像引用。
+- 复制发行脚本并保留相对目录，避免同名文件覆盖。
+
+`.github/workflows/publish-images.yml` 只在真实 tag 推送后构建镜像、读取 digest 并生成候选包。开源 Beta 由维护者在检查候选包后上传 GitHub Release，工作流不自动公开下载。
+
+## Beta 包验证
+
+```powershell
+powershell -NoProfile -File scripts/release/Test-ReleasePackage.ps1 -ReleaseDirectory <发行目录>
+```
+
+验证清单结构、固定 digest、资产大小和 SHA256。开源 Beta 不要求 Authenticode 证书；`-RequireSignature` 仅保留给未来需要商业签名分发的场景。Beta 仍保留固定版本、备份恢复、隐私检查和升级来源门禁，但不采用正式商业发行流程。
+
+## 安装校验
+
+Windows 安装器默认选择最新的完整稳定 Release；如果 GitHub 的最新 Release 缺少 `release-manifest.json`、固定 Compose 或环境模板附件，会回退到最近一个附件齐全的稳定版，并在安装完成时显示实际安装版本。显式设置 `AUGURA_RELEASE_VERSION` 时严格使用指定版本，不做版本回退。安装器下载清单指定的 Compose 与环境模板并校验 SHA256；环境模板也可从同一 tag 的源码取得，但必须通过相同的 SHA256 校验。任何校验不匹配都必须终止安装。
+
+可显式指定 `AUGURA_RELEASE_VERSION` 固定安装版本。自定义/备用下载源仍必须提供同一清单并通过相同校验，不能因镜像站而免除 digest 验证。
+
+Docker 引擎已健康时，Windows 安装器跳过 WSL2 安装检查；非交互升级遇到 WSL2 不可用会停止，不自动修改系统组件。WSL2 安装后如需重启，安装器以退出码 10 结束，升级器不得将其报告为成功。安装完成前会分别检查 API 与 Web 首页；`AUGURA_API_HEALTH_URL` 和 `AUGURA_WEB_HEALTH_URL` 可覆盖隔离环境的健康检查地址。Launcher 首次安装成功后自动打开 Web 页面；非交互模式不自动打开浏览器。
+
+离线或隔离环境可显式设置 `AUGURA_USE_PRELOADED_IMAGES=1`，跳过在线 pull 并使用本机已有镜像。Compose 仍按清单中的固定 digest 启动；缺少对应镜像时启动会失败，因此该选项不会绕过镜像固定或资产哈希校验。
+
+Windows Beta 启动器会在验证发行清单和固定 Compose 的 SHA256 后，额外写入 `.augura-storage-compat.yml`。上游 MinIO Community 已停止提供预构建社区发行物，旧发行版 Compose 中的 `minio/minio` 和 `minio/mc` Docker Hub 引用可能已无法拉取；启动器因此把这两个服务映射到固定 digest 的 PGSTY SILO 镜像，初始化服务使用镜像内匹配的 mcli。SILO 保持 S3 API、`MINIO_*` 环境变量和 MinIO 数据格式兼容；启动器另外下载同一发行标签的 Windows x64 mcli ZIP，并校验固定 SHA256，再用它创建素材桶、应用用户和最小权限策略。临时客户端配置目录在初始化后删除。原始发布 Compose 和发布资产哈希记录不会被改写。
+
+当前固定容器版本为 `RELEASE.2026-11-12T00-00-00Z`：SILO `sha256:c20d112390b9a9ce8c11b8af95ad35bcaa62f4759663c09c936cd8d2b511f329`；Windows x64 mcli 安装包 SHA256 为 `dab3b7d61ced27a92a469bfeaf71619c9dd70ed53afb6c313b7d0553b66a4313`。更换该兼容版本必须复核发行来源、digest、Windows 客户端资产摘要、应用的 S3/IAM 初始化流程，再更新启动器。
+
+## 升级前强制备份
+
+`scripts/upgrade-local.ps1` 先调用 `scripts/local-backup/Backup.ps1`。没有成功生成的加密备份时，升级必须停止。
+
+升级器优先使用 `AUGURA_HOME` 或用户目录中的实际安装位置；从源码目录执行其他安装位置时，必须传 `-ProjectRoot <实际安装目录>`。同一目录与目标版本会传给安装器，结束后恢复调用方环境。
+
+Windows 安装器在健康检查成功后写入 `.release-version`。同一版本重装不需要升级确认；版本变化必须由 `upgrade-local.ps1` 在备份成功后设置确认标记，直接运行安装器不能绕过。没有版本记录的既有安装以 `legacy-unversioned` 表示，只有发行评审明确认证该来源后才能升级。
+
+清单 `upgrade.from_versions` 为空表示尚未认证任何来源版本，不表示可以从任意版本升级。实际升级范围需在发行评审中显式填写。shell 安装脚本尚无等价的全资产升级流程，不得作为已认证升级入口。
+
+`scripts/release/Invoke-Tests.ps1` 包含正常升级和安装器退出码 42 的合成故障注入，验证版本记录、原始状态、安全备份及调用方环境。它们只是编排回归，不等同于 A06/A07 所要求的真实 Docker 旧版本、迁移和业务数据验收。
+
+升级失败后：
+
+- 显示安全备份位置。
+- 不将重启旧镜像描述为数据库回滚。
+- 需要恢复时，使用经过验证的恢复流程，并明确数据覆盖影响。
+- 不可逆迁移必须在发行说明中标注。
+
+## Windows 开源 Beta 安装器
+
+`scripts/installer/Augura.iss` 使用 Inno Setup 6，候选目标为 Windows 10 22H2（19045）或 Windows 11 23H2+（22631+）的 Intel/AMD x64 系统，按当前用户安装，并提供简体中文向导、开始菜单 Launcher 和可选桌面入口。Windows 10 尚未完成真实环境认证。安装器只部署经过复核的脚本与文档，不打包测试脚本，不引入完整桌面运行时。
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/installer/Build-Installer.ps1 -OutputDir "<Beta 输出目录>"
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/installer/Invoke-Tests.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/setup/Invoke-Tests.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/launcher/Invoke-Tests.ps1
+```
+
+构建版本必须与 `APP_VERSION` 一致，产物名称包含 `Beta`，构建清单记录大小、SHA256、最低 Windows 版本、目标支持矩阵及 Windows 10 认证状态。隔离测试使用单独目录，不替代真实 Windows 10/11 首启验收。卸载删除安装器部署的程序文件，默认保留 `.env`、uploads 和 Docker 数据卷；彻底删除业务数据不在当前 Beta 中自动执行。
+
+安装器复用 `install.ps1` 的固定 Release、资产哈希和升级门禁。Beta 不采购代码签名证书，界面和文件名只标注 `Beta`。仍按现有 `LICENSE` 和隐私说明使用，不把 Beta 描述为经过完整企业验收的商业版本。
+
+## 可选签名
+
+`scripts/release/sign-artifact.ps1` 保留为未来的可选签名工具。当前开源 Beta 不要求证书、不生成真实签名，也不因此阻止用户下载。
+
+## 真实镜像隔离升级验收
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/release/Invoke-UpgradeIsolatedTests.ps1 -TestRoot "<独立测试目录>" -PythonPath "<Python 路径>"
+```
+
+该演练从 Git 标签还原 `v0.11.1` 和 `v0.12.0` 部署，使用 GHCR 已发布镜像及固定 digest，并覆盖 0021–0024 的真实数据库迁移。测试数据全部虚构。正常路径验证业务素材、Neo4j、MinIO、uploads、裁决和版本记录；故障路径把 API 映射到另一端口，使目标健康检查失败，再使用升级前备份恢复并逐项核验。隔离项目使用独立 Compose 名称、端口和数据卷，结束后删除测试容器与卷。
+
+报告写入 `<独立测试目录>/upgrade-isolated-test-report.json`。该脚本只认证这条明确测试过的升级路径，不自动认证其他来源版本，也不替代干净 Windows 10/11 的非开发者验收。
+
+## 官网与下载中心候选
+
+`website/` 是无框架、无外部字体或脚本依赖的静态单页，可直接导出到静态托管。产品截图来自现有公开文档，Launcher 使用明确标注的虚构演示；不包含业务 API、上传、模型调用或静态交互 Demo。
+
+```powershell
+python -m http.server 4173 --bind 127.0.0.1 --directory website
+```
+
+`download.json` 在 Beta 下载配置中同时提供 `status=ready`、`channel=beta`、一致的语义化版本、64 位 SHA256 和 HTTPS 下载地址，页面才开放下载。配置缺失或校验失败保持关闭。Beta 不要求签名状态字段，但仍必须提供真实安装包、版本和哈希，不链接空资产。
+
+## 验证边界
+
+合成测试使用虚构版本、镜像、digest 和数据。真实镜像演练也只使用虚构业务数据。隔离测试不得使用生产端口、数据卷、真实素材或真实凭证。发行成功不能只看镜像构建成功，还必须验证安装输入、备份恢复和升级失败路径。

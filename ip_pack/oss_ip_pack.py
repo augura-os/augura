@@ -90,7 +90,7 @@ CARD_PROMPT_VERSION: str = "fingerprint-card-v2"
 # ending（结局）是骨架身份的一部分：同骨架不同结局 → 判异
 # （依据：Bad North 式塔防成功/失败用户判拆）。
 
-CREATIVE_FAMILIES: tuple[str, ...] = ("slg", "merge", "puzzle", "other")
+CREATIVE_FAMILIES: tuple[str, ...] = ("slg", "merge", "puzzle", "rpg", "other")
 
 FAMILY_TRACKS: dict[str, tuple[str, ...]] = {
     # 用户口径：先分辨主打模拟经营 / 街机操作 / 放置成长 / 塔防
@@ -99,6 +99,8 @@ FAMILY_TRACKS: dict[str, tuple[str, ...]] = {
     "merge": ("drama", "gameplay", "misleading", "asmr", "ugc", "brand"),
     # Puzzle 不分赛道：骨架轴（展示框架×情绪钩子）直接承载区分
     "puzzle": ("puzzle",),
+    # RPG 五大常见赛道：抽卡炫耀 / 战力爽感 / 剧情驱动 / 放置成长 / 其他
+    "rpg": ("gacha-showcase", "boss-progression", "story-drama", "idle-power", "other"),
     "other": ("other",),
 }
 
@@ -184,6 +186,21 @@ SKELETONS: dict[str, dict[str, str]] = {
         "pz-dressup-dilemma": "时尚装扮二选一弧（NPC 评判，社交性死亡惩罚）",
         "pz-ai-spectacle": "AI 生成奇观钩（前贴奇观+真实玩法）",
         "pz-fake-influencer": "假网红/假播客弧",
+        "pz-match3-combo-blast": "三消/点消道具连爆清屏爽感弧",
+        "pz-match3-boss-battle": "消除充能攻击怪物/Boss 战弧（三消+RPG 混合）",
+        "pz-match3-crisis-save": "消除限时解困弧（通过消除清障救火/防水/救角色）",
+    },
+    "rpg": {
+        "rpg-gacha-pull": "抽卡十连/保底出金/SSR 炫耀展示弧",
+        "rpg-zero-to-god": "零氪开局→装备/战力飙升秒杀 Boss 成长弧",
+        "rpg-level-humiliation": "低战力/低等级被嘲讽踢出队伍→逆袭打脸弧",
+        "rpg-boss-raid-fail": "挑战强力 Boss 团灭/残血翻车挑衅弧，ending=fail",
+        "rpg-skill-combo-showcase": "华丽技能连招/满屏清怪割草爽感展示弧",
+        "rpg-team-synergy-choice": "阵容搭配/职业二选一/角色升星进化对比弧",
+        "rpg-gear-upgrade-loop": "刷怪爆装/开箱子/合成神装战力数字暴涨弧",
+        "rpg-story-drama": "剧情向/背叛复仇/动画 CG 悬念驱动弧",
+        "rpg-fake-minigame-hook": "副玩法引流（跑酷倍增/拔针/躲弹幕）切入真 RPG 玩法",
+        "rpg-ugc-promo": "兑换码福利/真人试玩口播/送千抽品宣弧",
     },
 }
 
@@ -202,7 +219,7 @@ FINGERPRINT_CARD_SYSTEM = (
     "evidence of ONE creative, produce its structural fingerprint card. "
     "Output JSON only.\n"
     "Fields:\n"
-    "- family: one of slg|merge|puzzle|other (which game-category taxonomy "
+    "- family: one of slg|merge|puzzle|rpg|other (which game-category taxonomy "
     "this creative fits).\n"
     "- track: the sub-direction within that family (the first entry of "
     "track_candidates; keep it consistent with your top candidate).\n"

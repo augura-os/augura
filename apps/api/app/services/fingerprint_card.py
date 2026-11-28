@@ -37,6 +37,14 @@ logger = logging.getLogger(__name__)
 
 CARD_VERSION = ip_pack.CARD_PROMPT_VERSION
 
+GENRE_TO_DEFAULT_FAMILY: dict[str, str] = {
+    "casual_slg": "slg",
+    "idle_tycoon": "slg",
+    "merge2": "merge",
+    "match3": "puzzle",
+    "rpg": "rpg",
+}
+
 ENDING_VALUES = (
     "success", "fail", "twist-up", "twist-down", "open", "none", "unknown",
 )
@@ -165,12 +173,23 @@ def parse_card(raw: Any) -> FingerprintCard | None:
 
 
 def build_card(
-    config: AIConfig, evidence_text: str, *, max_tokens: int = 1200,
+    config: AIConfig,
+    evidence_text: str,
+    *,
+    max_tokens: int = 1200,
+    project_genre: str | None = None,
 ) -> FingerprintCard | None:
     """调 LLM 打一个 creative 的指纹卡；失败（限流/解析错）→ None。"""
     if not evidence_text.strip():
         return None
-    user = f"【骨架库】\n{_taxonomy_brief()}\n\n【素材分析证据】\n{evidence_text}"
+    default_family = GENRE_TO_DEFAULT_FAMILY.get(project_genre or "")
+    prior = (
+        f"【项目品类先验】本项目品类为 {project_genre}（默认主族：{default_family}）；"
+        "除非素材本体明确展示其他品类玩法，否则优先在该主族骨架库中选码。\n\n"
+        if default_family
+        else ""
+    )
+    user = f"{prior}【骨架库】\n{_taxonomy_brief()}\n\n【素材分析证据】\n{evidence_text}"
     raw = complete_json(config, system=ip_pack.FINGERPRINT_CARD_SYSTEM,
                         user=user, max_tokens=max_tokens)
     return parse_card(raw)
@@ -181,7 +200,7 @@ class SharedCardCache(dict[str, FingerprintCard | None]):
 
 
 _SHARED_CARDS: OrderedDict[
-    tuple[str, str, float, str, str, int, str], FingerprintCard
+    tuple[str, str, float, str, str, int, str, str], FingerprintCard
 ] = OrderedDict()
 _SHARED_CARD_LOCK = threading.Lock()
 _SHARED_CARD_HITS = 0
@@ -213,20 +232,25 @@ def get_card(
     cache: dict[str, FingerprintCard | None] | None = None,
     *,
     max_tokens: int = 1200,
+    project_genre: str | None = None,
 ) -> FingerprintCard | None:
     """按证据哈希缓存卡片；生产共享缓存只保存成功解析的卡片。
 
     普通 dict / None 保持原有独立缓存语义，供测试与离线回测使用。
-    共享缓存按接口、模型、温度、Prompt 版本隔离，不写 API Key 或数据库。
+    共享缓存按接口、模型、温度、Prompt 版本与项目品类隔离，不写 API Key 或数据库。
     """
     global _SHARED_CARD_HITS, _SHARED_CARD_MISSES
     if cache is None:
-        return build_card(config, evidence_text, max_tokens=max_tokens)
+        return build_card(
+            config, evidence_text, max_tokens=max_tokens, project_genre=project_genre
+        )
     key = cache_key(evidence_text)
     if key in cache:
         return cache[key]
     if not isinstance(cache, SharedCardCache):
-        cache[key] = build_card(config, evidence_text, max_tokens=max_tokens)
+        cache[key] = build_card(
+            config, evidence_text, max_tokens=max_tokens, project_genre=project_genre
+        )
         return cache[key]
 
     shared_key = (
@@ -236,6 +260,7 @@ def get_card(
         CARD_VERSION,
         ip_pack.MERGE_JUDGE_PROMPT_VERSION,
         max_tokens,
+        project_genre or "",
         key,
     )
     with _SHARED_CARD_LOCK:
@@ -246,7 +271,9 @@ def get_card(
         else:
             _SHARED_CARD_MISSES += 1
     if card is None:
-        built = build_card(config, evidence_text, max_tokens=max_tokens)
+        built = build_card(
+            config, evidence_text, max_tokens=max_tokens, project_genre=project_genre
+        )
         with _SHARED_CARD_LOCK:
             card = _SHARED_CARDS.get(shared_key)
             if card is None and built is not None:

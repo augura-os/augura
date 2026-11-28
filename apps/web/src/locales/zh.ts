@@ -83,6 +83,12 @@ export const zh: Record<string, string> = {
   "onboarding.genre.other.desc": "暂不确定",
   "onboarding.decideLater": "暂不选择",
   "onboarding.saveAndStart": "保存并开始",
+  "onboarding.nextStepAi": "下一步：配置 AI 接口",
+  "onboarding.aiStepTitle": "配置分析模型 API",
+  "onboarding.aiStepIntro": "粘贴一个 OpenAI / Kimi 兼容的 API Key 即可开始自动分析视频，推荐先点「测试连接」验证。",
+  "onboarding.back": "上一步",
+  "onboarding.skipAi": "先跳过，稍后再配",
+  "onboarding.saveAndUpload": "保存并去上传素材",
 
   // --- 今日建议（RecommendationPanel） ---
   "brief.title": "今日建议",
@@ -559,6 +565,10 @@ export const zh: Record<string, string> = {
   "upload.fbName": "Facebook 报表",
   "upload.fbNoteB": " 为准（中文看板可解析入库，但不作为今日建议的判定依据）。",
   "upload.viewUploaded": "在 Assets 查看已上传的 {n} 个文件 →",
+  "upload.goGraph": "前往创意图谱查看与建族 →",
+  "upload.missingAiKey": "尚未配置 AI API Key：素材可先上传，但需要配置后才会自动运行视觉分析。",
+  "upload.goSettings": "去配置 AI Key →",
+  "upload.detectedPrefixes": "检测到文件名里的新市场前缀（启用后可自动识别同名多语言变体）：",
   "upload.clearList": "清空列表",
   "upload.tooLarge": "文件超过 {n} 大小上限",
   "upload.maxSizeNote": "单个文件大小上限 {n}。",

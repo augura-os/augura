@@ -391,13 +391,25 @@ export function fetchAiModels(): Promise<string[]> {
   );
 }
 
-/** 连接测试：验证已保存的 key+URL；带 visionModel 时验证它在模型列表中。 */
-export function testAiConnection(visionModel?: string): Promise<AiTestResult> {
-  return unwrap(
-    apiClient.post<ApiResponse<AiTestResult>>("/settings/ai/test", {
-      vision_model: visionModel || null,
-    }),
-  );
+/** 连接测试：验证表单草稿或已保存的 key+URL；带 visionModel 时验证它在模型列表中。 */
+export function testAiConnection(
+  input?:
+    | string
+    | {
+        vision_model?: string;
+        base_url?: string;
+        api_key?: string;
+      },
+): Promise<AiTestResult> {
+  const payload =
+    typeof input === "string"
+      ? { vision_model: input || null }
+      : {
+          vision_model: input?.vision_model || null,
+          base_url: input?.base_url || null,
+          api_key: input?.api_key || null,
+        };
+  return unwrap(apiClient.post<ApiResponse<AiTestResult>>("/settings/ai/test", payload));
 }
 
 /** POST /settings/product-facts/import — 上传产品资料文件（md/txt/docx/pdf），

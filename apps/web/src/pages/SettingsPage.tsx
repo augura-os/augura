@@ -315,11 +315,15 @@ export default function SettingsPage() {
       .finally(() => setModelsLoading(false));
   };
 
-  // 连接测试：验证的是已保存的 Base URL + Key（改动未保存时不生效）
+  // 连接测试：支持直接测试当前输入框中的草稿（未保存也可测），空值字段回落已保存配置
   const onTestConnection = () => {
     setTesting(true);
     setTestResult(null);
-    testAiConnection(visionModel.trim() || undefined)
+    testAiConnection({
+      vision_model: visionModel.trim() || undefined,
+      base_url: baseUrl.trim() || undefined,
+      api_key: apiKey.trim() || undefined,
+    })
       .then((result) => setTestResult(result))
       .catch((err) =>
         setTestResult({

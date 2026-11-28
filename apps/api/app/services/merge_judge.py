@@ -160,6 +160,7 @@ def judge_pair(
     evidence_a: PairEvidence,
     evidence_b: PairEvidence,
     card_cache: dict[str, FingerprintCard | None] | None = None,
+    project_genre: str | None = None,
 ) -> MergeJudgement | None:
     """打卡（按证据哈希缓存）→ 代码规则匹配 →（判异时）复核闸。
 
@@ -168,8 +169,12 @@ def judge_pair(
     灰区。card_cache 由调用方持有一次批量运行共享，避免同素材重复
     调 LLM（限流环境下是关键成本项）。
     """
-    card_a = get_card(config, evidence_a.full_text(), card_cache)
-    card_b = get_card(config, evidence_b.full_text(), card_cache)
+    card_a = get_card(
+        config, evidence_a.full_text(), card_cache, project_genre=project_genre
+    )
+    card_b = get_card(
+        config, evidence_b.full_text(), card_cache, project_genre=project_genre
+    )
     if card_a is None or card_b is None:
         return None
     relation = match_cards(card_a, card_b)

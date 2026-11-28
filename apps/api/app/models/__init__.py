@@ -1,6 +1,7 @@
 """All ORM models — importing this package registers every table on Base."""
 
 from app.models.asset import AnalysisResult, CreativeAsset, Performance
+from app.models.auto_merge import AutoMergeRecord
 from app.models.base import Base, TimestampMixin, new_uuid
 from app.models.creative import Creative, CreativeVariant
 from app.models.creative_diagnosis import CreativeDiagnosis
@@ -21,6 +22,7 @@ from app.models.verdict_snapshot import VerdictSnapshot
 __all__ = [
     "AnalysisJob",
     "AnalysisResult",
+    "AutoMergeRecord",
     "Base",
     "Creative",
     "CreativeAsset",

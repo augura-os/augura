@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from datetime import datetime
 from typing import Literal
 
 from pydantic import BaseModel, Field
@@ -40,6 +41,19 @@ class MergeRequest(BaseModel):
     force_reason: str = ""
 
 
+class MergeBulkPairIn(BaseModel):
+    """批量合并的单对输入（source 并入 target）。"""
+
+    source_creative_id: str
+    target_creative_id: str
+
+
+class MergeBulkRequest(BaseModel):
+    """批量合并（POST /graph/merge/bulk），单批上限 50。"""
+
+    pairs: list[MergeBulkPairIn] = Field(max_length=50)
+
+
 class SimilarRequest(BaseModel):
     source_creative_id: str
     target_creative_id: str
@@ -69,3 +83,39 @@ class SimilarCloseRequest(BaseModel):
 class SplitRequest(BaseModel):
     creative_id: str
     variant_ids: list[str] = Field(default_factory=list)
+
+
+class AutoMergeRecordOut(BaseModel):
+    """单条可逆自动合并/入库直通审计记录。"""
+
+    id: str
+    kind: Literal["merge", "cluster"]
+    target_creative_id: str | None = None
+    target_creative_name: str
+    source_creative_name: str
+    moved_variant_count: int
+    evidence: str = ""
+    created_at: datetime
+    undone_at: datetime | None = None
+    undone_creative_id: str | None = None
+    undo_reason: str = ""
+    can_undo: bool = False
+
+
+class AutoMergeListOut(BaseModel):
+    """图谱页顶部动态条与审计抽屉数据源。"""
+
+    items: list[AutoMergeRecordOut] = Field(default_factory=list)
+    total_active: int = 0
+    total_variants_merged: int = 0
+    target_creative_count: int = 0
+
+
+class AutoMergeUndoRequest(BaseModel):
+    reason: str = ""
+
+
+class AutoMergeUndoOut(BaseModel):
+    record: AutoMergeRecordOut
+    restored_creative_id: str
+    restored_creative_name: str

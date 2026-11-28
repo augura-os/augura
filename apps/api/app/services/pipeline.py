@@ -50,7 +50,7 @@ from app.repositories.tags import (
     preserve_sticky_tags,
 )
 from app.schemas.analysis import AnalysisPayload
-from app.services import graph_sync
+from app.services import graph_sync, markets, merge_ops
 from app.services.analysis import AnalysisService
 from app.services.clustering import (
     BORDERLINE_LOW,
@@ -68,6 +68,7 @@ from app.services.embedding import (
 )
 from app.services.judge_calibration import judge_auto_allowed
 from app.services.media import build_contact_sheet, extract_smart_frames
+from app.services.merge_guard import find_db_ruling, find_prior_ruling
 from app.services.merge_measure import (
     AUTO_MERGE_DERIVATION_FACTORS,
     MIN_ALIGNED_FRACTION_FOR_AUTO,
@@ -76,7 +77,12 @@ from app.services.merge_measure import (
 )
 from app.services.settings import resolve_ai_config
 from app.services.storage import StorageService
-from app.services.variant_diff import measure_pair
+from app.services.variant_diff import (
+    measure_pair_with_crop as measure_pair,
+)
+from app.services.variant_diff import (
+    probe_metadata,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -210,6 +216,115 @@ def _competitor_creative_ids(db: Session) -> set[str]:
     }
 
 
+# market_key 确定性直通的最小剥离后键长，避免极短文件名误撞
+_MIN_MARKET_KEY_LEN = 4
+# 时长防呆：若两侧都能成功 probe 到真实时长且差异极大（>15s 且倍比 >2x），
+# 说明同名大概率是误命名，跳过直通回退常规级联。
+_MARKET_KEY_MAX_DURATION_DIFF_SEC = 15.0
+_MARKET_KEY_MAX_DURATION_RATIO = 2.0
+
+
+def _market_key_duration_compatible(
+    db: Session,
+    storage: StorageService | None,
+    local_video: str | None,
+    target_creative_id: str,
+) -> bool:
+    """轻量时长防呆：测不到视频元数据时放行（不因测试/无 ffprobe 阻断直通）。"""
+    if storage is None or local_video is None or not Path(local_video).is_file():
+        return True
+    try:
+        src_meta = probe_metadata(local_video)
+        if src_meta.duration <= 0.0:
+            return True
+        candidate = first_video_asset(db, target_creative_id)
+        if candidate is None:
+            return True
+        storage_key, filename = candidate
+        with tempfile.TemporaryDirectory(prefix="market-key-probe-") as tmp_dir:
+            cand_path = str(
+                Path(tmp_dir) / f"cand{Path(filename).suffix.lower()}"
+            )
+            storage.download_to(storage_key, cand_path)
+            cand_meta = probe_metadata(cand_path)
+        if cand_meta.duration <= 0.0:
+            return True
+        diff = abs(src_meta.duration - cand_meta.duration)
+        shorter = max(min(src_meta.duration, cand_meta.duration), 1.0)
+        longer = max(src_meta.duration, cand_meta.duration)
+        if (
+            diff > _MARKET_KEY_MAX_DURATION_DIFF_SEC
+            and longer / shorter > _MARKET_KEY_MAX_DURATION_RATIO
+        ):
+            return False
+    except Exception:  # noqa: BLE001 — 探测失败不阻断确定性同名直通
+        return True
+    return True
+
+
+def _find_market_key_target(
+    db: Session,
+    asset: CreativeAsset,
+    creative_name: str,
+    creatives: list[Creative],
+    *,
+    storage: StorageService | None = None,
+    local_video: str | None = None,
+) -> tuple[Creative, str] | None:
+    """H0 确定性多市场同名直通：去市场前缀同名 + 唯一非归档目标 + 无既定拆分裁决。"""
+    if not creatives or not asset.filename:
+        return None
+    prefixes = markets.resolve_market_prefixes(db)
+    key = markets.market_key(asset.filename, prefixes)
+    if len(key) < _MIN_MARKET_KEY_LEN:
+        return None
+    incoming_has_prefix = markets.has_market_prefix(asset.filename, prefixes)
+
+    eligible_by_id = {
+        c.id: c for c in creatives if c.lifecycle_state != "archived"
+    }
+    if not eligible_by_id:
+        return None
+
+    rows = db.execute(
+        select(CreativeVariant.creative_id, CreativeAsset.filename)
+        .join(CreativeAsset, CreativeAsset.id == CreativeVariant.asset_id)
+        .where(
+            CreativeVariant.creative_id.in_(eligible_by_id),
+            CreativeAsset.id != asset.id,
+            CreativeAsset.file_type != "excel",
+        )
+    ).all()
+
+    matched_ids: set[str] = set()
+    for cid, existing_filename in rows:
+        if markets.market_key(existing_filename, prefixes) != key:
+            continue
+        # 至少一侧显式带市场前缀，避免无前缀的普通同名文件（如 test.mp4）误并
+        if not (
+            incoming_has_prefix
+            or markets.has_market_prefix(existing_filename, prefixes)
+        ):
+            continue
+        matched_ids.add(cid)
+
+    if len(matched_ids) != 1:
+        return None
+
+    target = eligible_by_id[next(iter(matched_ids))]
+    candidate_name = creative_name.strip()
+    if candidate_name:
+        if find_prior_ruling(candidate_name, target.name) is not None:
+            return None
+        if find_db_ruling(db, candidate_name, target.name) is not None:
+            return None
+    if asset.file_type == "video" and not _market_key_duration_compatible(
+        db, storage, local_video, target.id
+    ):
+        return None
+    return target, key
+
+
 def _cluster(
     db: Session,
     asset: CreativeAsset,
@@ -264,59 +379,85 @@ def _cluster(
             creatives = [
                 c for c in creatives if c.id not in competitor_creative_ids
             ]
-    # shadow 默认（设计 §3.2，E0 拍板）：attach 判定永远走文本通道——
-    # embedding 只写入存储（representative/variant/analysis 三处），
-    # 不接管判定；向量召回通道在 E2 接 missed_merge_scan 候选并集。
-    candidates = top_creative_matches_by_text(
-        creative_name, text_signature, creatives, limit=2
-    )
-    threshold = TEXT_CLUSTER_THRESHOLD
-    decision = decide_cluster(candidates, threshold)
-
-    # 级联第 2 级：视频测量裁决（需要新素材本地视频 + 存储句柄）
-    attach: Creative | None = None
-    evidence = ""
-    measured: list[tuple[Creative, float, str | None]] = []
     # cluster 类别闸（P0-2 两层模型：类别级失控只停本类别自动执行）：
     # 刹车期间不做自动归入——新素材落散点（新建 creative），连测量成本
     # 一起省；与 dna_assign/merge_pair 同一降级哲学
     cluster_auto = judge_auto_allowed(db, "cluster")
-    if (
-        cluster_auto
-        and settings is not None
-        and storage is not None
-        and asset.file_type == "video"
-        and local_video is not None
-        and Path(local_video).is_file()
-    ):
-        measured = _measure_candidates(db, storage, local_video, candidates, decision)
-    winners = [
-        (c, a, f)
-        for c, a, f in measured
-        if a >= MIN_ALIGNED_FRACTION_FOR_AUTO or f in AUTO_MERGE_DERIVATION_FACTORS
-    ]
-    if winners:
-        attach, aligned, factor = max(winners, key=lambda item: item[1])
-        if aligned >= MIN_ALIGNED_FRACTION_FOR_AUTO:
-            evidence = (
-                f"视频帧对齐 {aligned:.0%} ≥ {MIN_ALIGNED_FRACTION_FOR_AUTO:.0%}"
-                f"（文本 {decision.score:.2f}）"
-            )
-        else:
-            # tier-2 证据通道：A-B 结构（前贴/尾帧不同）对齐率有数学上限
-            evidence = (
-                f"视频帧对齐 {aligned:.0%}（{factor} 裂变证据；"
-                f"文本 {decision.score:.2f}）"
-            )
-    elif cluster_auto and decision.action == "attach" and decision.creative is not None:
-        attach = decision.creative
-        margin_text = (
-            f"，margin {decision.margin:.2f}" if decision.margin is not None else ""
+
+    # H0 多市场同名直通：KS_EN-foo.mp4 与 KS_KR-foo.mp4 去市场前缀同名，
+    # 命中唯一非归档/非竞品族且无既定拆分裁决时直接挂入，跳过下游冗余审核。
+    attach: Creative | None = None
+    evidence = ""
+    if cluster_auto:
+        market_hit = _find_market_key_target(
+            db,
+            asset,
+            creative_name,
+            creatives,
+            storage=storage,
+            local_video=local_video,
         )
-        evidence = f"文本 {decision.score:.2f} ≥ {threshold:.2f}{margin_text}"
-        if measured:
-            aligned_text = " / ".join(f"{a:.0%}" for _c, a, _f in measured)
-            evidence += f"；视频对齐 {aligned_text} 未达直接关联阈值"
+        if market_hit is not None:
+            attach, matched_key = market_hit
+            evidence = f"多市场同名直通（market_key={matched_key}）"
+
+    # shadow 默认（设计 §3.2，E0 拍板）：attach 判定永远走文本通道——
+    # embedding 只写入存储（representative/variant/analysis 三处），
+    # 不接管判定；向量召回通道在 E2 接 missed_merge_scan 候选并集。
+    if attach is None:
+        candidates = top_creative_matches_by_text(
+            creative_name, text_signature, creatives, limit=2
+        )
+        threshold = TEXT_CLUSTER_THRESHOLD
+        decision = decide_cluster(candidates, threshold)
+
+        # 级联第 2 级：视频测量裁决（需要新素材本地视频 + 存储句柄）
+        measured: list[tuple[Creative, float, str | None]] = []
+        if (
+            cluster_auto
+            and settings is not None
+            and storage is not None
+            and asset.file_type == "video"
+            and local_video is not None
+            and Path(local_video).is_file()
+        ):
+            measured = _measure_candidates(
+                db, storage, local_video, candidates, decision
+            )
+        winners = [
+            (c, a, f)
+            for c, a, f in measured
+            if a >= MIN_ALIGNED_FRACTION_FOR_AUTO
+            or f in AUTO_MERGE_DERIVATION_FACTORS
+        ]
+        if winners:
+            attach, aligned, factor = max(winners, key=lambda item: item[1])
+            if aligned >= MIN_ALIGNED_FRACTION_FOR_AUTO:
+                evidence = (
+                    f"视频帧对齐 {aligned:.0%} ≥ {MIN_ALIGNED_FRACTION_FOR_AUTO:.0%}"
+                    f"（文本 {decision.score:.2f}）"
+                )
+            else:
+                # tier-2 证据通道：A-B 结构（前贴/尾帧不同）对齐率有数学上限
+                evidence = (
+                    f"视频帧对齐 {aligned:.0%}（{factor} 裂变证据；"
+                    f"文本 {decision.score:.2f}）"
+                )
+        elif (
+            cluster_auto
+            and decision.action == "attach"
+            and decision.creative is not None
+        ):
+            attach = decision.creative
+            margin_text = (
+                f"，margin {decision.margin:.2f}"
+                if decision.margin is not None
+                else ""
+            )
+            evidence = f"文本 {decision.score:.2f} ≥ {threshold:.2f}{margin_text}"
+            if measured:
+                aligned_text = " / ".join(f"{a:.0%}" for _c, a, _f in measured)
+                evidence += f"；视频对齐 {aligned_text} 未达直接关联阈值"
 
     if attach is not None:
         creative = attach
@@ -363,6 +504,15 @@ def _cluster(
         variant.embedding = embedding
         variant.embedding_model = stamp
     db.flush()
+    # 记录可逆自动归入快照（排除原地重分析同一 creative 的无变化情形）
+    if attach is not None and previous_creative_id != creative.id:
+        merge_ops.record_auto_cluster(
+            db,
+            target=creative,
+            variant_id=variant.id,
+            source_name=creative_name.strip() or Path(asset.filename).stem,
+            evidence=evidence,
+        )
     return creative, previous_creative_id
 
 

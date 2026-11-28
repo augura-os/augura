@@ -527,3 +527,185 @@ class TestCompetitorIsolation:
 
         assert creative.id == owned.id
         assert _cluster_logs(db_session, competitor.id) == []
+
+
+class TestMarketKeyFastPath:
+    """H0 多市场同名直通：去市场前缀同名直接挂入母创意，遵守全部安全边界。"""
+
+    def test_market_key_attaches_despite_zero_text_similarity(
+        self, db_session: Session, tmp_path: Path, monkeypatch
+    ) -> None:
+        existing = Creative(
+            id=str(uuid.uuid4()), name="alpha-en-concept", representative_text="alpha"
+        )
+        existing_asset = CreativeAsset(
+            id=str(uuid.uuid4()),
+            filename="KS_EN-260104-hero-run-v1.mp4",
+            file_type="video",
+            storage_key=f"test/{uuid.uuid4()}",
+        )
+        db_session.add_all([existing, existing_asset])
+        db_session.flush()
+        db_session.add(
+            CreativeVariant(
+                id=str(uuid.uuid4()),
+                creative_id=existing.id,
+                asset_id=existing_asset.id,
+                name="KS_EN-260104-hero-run-v1",
+            )
+        )
+        db_session.flush()
+
+        def _forbidden_measure(_a: str, _b: str):  # noqa: ANN202
+            raise AssertionError("market_key 直通不应触发完整视频帧对齐测量")
+
+        monkeypatch.setattr(pipeline, "measure_pair", _forbidden_measure)
+        incoming = _new_asset(db_session, filename="KS_KR-260104-hero-run-v1.mp4")
+        creative, _ = _cluster(
+            db_session,
+            incoming,
+            "totally-unrelated-korean-title",
+            None,
+            "unrelated korean text",
+            settings=_settings(tmp_path),
+            storage=_FakeStorage(_settings(tmp_path)),
+            local_video=_local_video(tmp_path),
+        )
+        assert creative.id == existing.id
+        logs = _cluster_logs(db_session, existing.id)
+        assert len(logs) == 1
+        assert "多市场同名直通" in logs[0].new_value
+
+    def test_market_key_requires_prefix_on_at_least_one_side(
+        self, db_session: Session
+    ) -> None:
+        existing = Creative(
+            id=str(uuid.uuid4()), name="plain-a", representative_text="plain a"
+        )
+        existing_asset = CreativeAsset(
+            id=str(uuid.uuid4()),
+            filename="generic-video-01.mp4",
+            file_type="video",
+            storage_key=f"test/{uuid.uuid4()}",
+        )
+        db_session.add_all([existing, existing_asset])
+        db_session.flush()
+        db_session.add(
+            CreativeVariant(
+                id=str(uuid.uuid4()),
+                creative_id=existing.id,
+                asset_id=existing_asset.id,
+                name="generic-video-01",
+            )
+        )
+        db_session.flush()
+
+        incoming = _new_asset(db_session, filename="generic-video-01.mp4")
+        creative, _ = _cluster(
+            db_session, incoming, "completely-different", None, "completely different"
+        )
+        assert creative.id != existing.id
+
+    def test_market_key_respects_cluster_gate(self, db_session: Session) -> None:
+        SettingsRepository(db_session).set("judge_auto_enabled:cluster", "false")
+        existing = Creative(
+            id=str(uuid.uuid4()), name="gated-en", representative_text="gated"
+        )
+        existing_asset = CreativeAsset(
+            id=str(uuid.uuid4()),
+            filename="KS_EN-gated-promo.mp4",
+            file_type="video",
+            storage_key=f"test/{uuid.uuid4()}",
+        )
+        db_session.add_all([existing, existing_asset])
+        db_session.flush()
+        db_session.add(
+            CreativeVariant(
+                id=str(uuid.uuid4()),
+                creative_id=existing.id,
+                asset_id=existing_asset.id,
+                name="KS_EN-gated-promo",
+            )
+        )
+        db_session.flush()
+
+        incoming = _new_asset(db_session, filename="KS_KR-gated-promo.mp4")
+        creative, _ = _cluster(
+            db_session, incoming, "different", None, "different"
+        )
+        assert creative.id != existing.id
+
+    def test_market_key_respects_split_ruling(self, db_session: Session) -> None:
+        from app.models import SplitRuling
+
+        existing = Creative(
+            id=str(uuid.uuid4()), name="concept-en", representative_text="en"
+        )
+        existing_asset = CreativeAsset(
+            id=str(uuid.uuid4()),
+            filename="KS_EN-ruled-pair.mp4",
+            file_type="video",
+            storage_key=f"test/{uuid.uuid4()}",
+        )
+        db_session.add_all([existing, existing_asset])
+        db_session.flush()
+        db_session.add(
+            CreativeVariant(
+                id=str(uuid.uuid4()),
+                creative_id=existing.id,
+                asset_id=existing_asset.id,
+                name="KS_EN-ruled-pair",
+            )
+        )
+        low, high = sorted(("concept-en", "concept-kr"))
+        db_session.add(
+            SplitRuling(name_a=low, name_b=high, reason="人工裁决拆分")
+        )
+        db_session.flush()
+
+        incoming = _new_asset(db_session, filename="KS_KR-ruled-pair.mp4")
+        creative, _ = _cluster(
+            db_session, incoming, "concept-kr", None, "kr"
+        )
+        assert creative.id != existing.id
+
+    def test_market_key_vetoed_by_extreme_duration_mismatch(
+        self, db_session: Session, tmp_path: Path, monkeypatch
+    ) -> None:
+        existing = Creative(
+            id=str(uuid.uuid4()), name="dur-en", representative_text="en"
+        )
+        existing_asset = CreativeAsset(
+            id=str(uuid.uuid4()),
+            filename="KS_EN-dur-check.mp4",
+            file_type="video",
+            storage_key=f"test/{uuid.uuid4()}",
+        )
+        db_session.add_all([existing, existing_asset])
+        db_session.flush()
+        db_session.add(
+            CreativeVariant(
+                id=str(uuid.uuid4()),
+                creative_id=existing.id,
+                asset_id=existing_asset.id,
+                name="KS_EN-dur-check",
+            )
+        )
+        db_session.flush()
+
+        def _fake_probe(path: str) -> VideoMeta:
+            return _meta(duration=10.0 if "new.mp4" in path else 45.0)
+
+        monkeypatch.setattr(pipeline, "probe_metadata", _fake_probe)
+        incoming = _new_asset(db_session, filename="KS_KR-dur-check.mp4")
+        creative, _ = _cluster(
+            db_session,
+            incoming,
+            "unrelated-kr",
+            None,
+            "unrelated kr",
+            settings=_settings(tmp_path),
+            storage=_FakeStorage(_settings(tmp_path)),
+            local_video=_local_video(tmp_path),
+        )
+        assert creative.id != existing.id

@@ -29,6 +29,7 @@ import {
   linkSimilar,
   linkSimilarBulk,
   mergeCreatives,
+  mergeCreativesBulk,
   suggestFamilies,
   updateDerivation,
   updateLifecycle,
@@ -1095,6 +1096,23 @@ function FamilyBootstrapActions({ item }: { item: ReviewItem }) {
           ))}
         </span>
       ) : null}
+      {family.members.some((member) => member.preview_asset_id) ? (
+        <span className="mt-1 flex gap-1 overflow-x-auto pb-0.5">
+          {family.members
+            .filter((member) => Boolean(member.preview_asset_id))
+            .slice(0, 6)
+            .map((member) => (
+              <img
+                key={member.id}
+                src={`/assets/${member.preview_asset_id}/media?variant=thumb`}
+                alt={member.name}
+                title={member.name}
+                loading="lazy"
+                className="h-9 w-14 shrink-0 rounded border border-black/10 bg-neutral-100 object-cover"
+              />
+            ))}
+        </span>
+      ) : null}
       <span className="mt-0.5 line-clamp-2 block text-[10px] leading-snug text-neutral-400">
         {t("inbox.family.members").replace("{n}", String(family.members.length))}
         {"："}
@@ -1226,9 +1244,11 @@ export function ReviewInboxPanel({
   const [collapsed, setCollapsed] = useState(true);
   const [showNewFamily, setShowNewFamily] = useState(false);
   const [showObservations, setShowObservations] = useState(false);
+  const [showAiSplit, setShowAiSplit] = useState(false);
   const [observationPage, setObservationPage] = useState(0);
   const queryClient = useQueryClient();
   const observingPairsTotal = data?.observing_pairs_total ?? 0;
+  const aiSplitMerges = data?.ai_split_merges ?? [];
   const observationsQuery = useQuery({
     queryKey: ["review-observations", observationPage],
     queryFn: () =>
@@ -1260,8 +1280,17 @@ export function ReviewInboxPanel({
   const [familyPreview, setFamilyPreview] = useState<ReviewItem[] | null>(null);
   const [assignDnaId, setAssignDnaId] = useState("");
   const [batchHint, setBatchHint] = useState<string | null>(null);
-  // P0b：批量否决确认 modal 的待提交对、合并候选分页页码、键盘焦点对的选中 key
+  // P0b：批量否决 / 批量合并确认 modal 的待提交对、合并候选分页页码、键盘焦点对的选中 key
   const [rejectPreview, setRejectPreview] = useState<ReviewItem[] | null>(null);
+  const [mergePreview, setMergePreview] = useState<{
+    pairs: Array<{
+      source_creative_id: string;
+      source_name: string;
+      target_creative_id: string;
+      target_name: string;
+    }>;
+    idToKey: Map<string, string>;
+  } | null>(null);
   const [mergePage, setMergePage] = useState(0);
   const [focusKey, setFocusKey] = useState<string | null>(null);
   const mergeHandles = useRef(new Map<string, MergeActionsHandle>());
@@ -1331,16 +1360,22 @@ export function ReviewInboxPanel({
     void queryClient.invalidateQueries({ queryKey: ["review-queue"] });
     void queryClient.invalidateQueries({ queryKey: ["dnas"] });
     void queryClient.invalidateQueries({ queryKey: ["graph"] });
+    void queryClient.invalidateQueries({ queryKey: ["auto-merges"] });
+    void queryClient.invalidateQueries({ queryKey: ["recommendations"] });
   };
 
   /** per-item 增量更新（契约 §2.5）：success/skipped 移除、failed 保留标红 */
-  const applyBatchResponse = (response: BatchResponse) => {
+  const applyBatchResponse = (
+    response: BatchResponse,
+    extraIdToKey?: Map<string, string>,
+  ) => {
     // 批量否决回合成 id "<cid>:<rid>"，与单 id 映射合并（两者键空间不相交）。
     // 单 id 映射排除 merge 条目：同一 creative 可能同时是待归族和多对候选的
     // 端点，merge 对必须走合成 id，否则批量归族的结果会误摘候选卡片。
     const idToKey = new Map([
       ...keyByItemId(batchItems.filter((item) => item.kind !== "merge_candidate")),
       ...keyByPairId(batchItems),
+      ...(extraIdToKey ?? []),
     ]);
     const { removed, failed } = reduceBatchResults(response.results);
     const removedKeySet = new Set(
@@ -1391,7 +1426,7 @@ export function ReviewInboxPanel({
   const assignBatchMutation = useMutation({
     mutationFn: ({ creativeIds, dnaId }: { creativeIds: string[]; dnaId: string }) =>
       batchAssignDna(creativeIds, dnaId, crypto.randomUUID()),
-    onSuccess: applyBatchResponse,
+    onSuccess: (response) => applyBatchResponse(response),
     onError: (error) => setBatchHint(apiErrorText(error, t) || t("common.failedRetry")),
   });
 
@@ -1405,6 +1440,76 @@ export function ReviewInboxPanel({
     },
     onError: (error) => setBatchHint(apiErrorText(error, t) || t("common.failedRetry")),
   });
+
+  const mergeBatchMutation = useMutation({
+    mutationFn: (payload: {
+      pairs: Array<{ source_creative_id: string; target_creative_id: string }>;
+      idToKey: Map<string, string>;
+    }) => mergeCreativesBulk(payload.pairs, crypto.randomUUID()),
+    onSuccess: (response, variables) => {
+      setMergePreview(null);
+      applyBatchResponse(response, variables.idToKey);
+    },
+    onError: (error) => setBatchHint(apiErrorText(error, t) || t("common.failedRetry")),
+  });
+
+  const openSelectedMergePreview = (items: ReviewItem[]) => {
+    const pairs: Array<{
+      source_creative_id: string;
+      source_name: string;
+      target_creative_id: string;
+      target_name: string;
+    }> = [];
+    const idToKey = new Map<string, string>();
+    for (const item of items) {
+      if (!item.creative_id || !item.related_creative_id) continue;
+      pairs.push({
+        source_creative_id: item.related_creative_id,
+        source_name: item.related_creative_name ?? item.related_creative_id,
+        target_creative_id: item.creative_id,
+        target_name: item.creative_name ?? item.creative_id,
+      });
+      idToKey.set(
+        `${item.related_creative_id}:${item.creative_id}`,
+        selectionKey("merge_candidate", item),
+      );
+    }
+    if (pairs.length > 0) setMergePreview({ pairs, idToKey });
+  };
+
+  const openClusterMergeIntoHub = (
+    hubId: string,
+    hubName: string,
+    items: ReviewItem[],
+  ) => {
+    const seenSources = new Set<string>();
+    const pairs: Array<{
+      source_creative_id: string;
+      source_name: string;
+      target_creative_id: string;
+      target_name: string;
+    }> = [];
+    const idToKey = new Map<string, string>();
+    for (const item of items) {
+      if (!item.creative_id || !item.related_creative_id) continue;
+      const sourceId =
+        item.creative_id === hubId ? item.related_creative_id : item.creative_id;
+      const sourceName =
+        item.creative_id === hubId
+          ? item.related_creative_name ?? item.related_creative_id
+          : item.creative_name ?? item.creative_id;
+      if (sourceId === hubId || seenSources.has(sourceId)) continue;
+      seenSources.add(sourceId);
+      pairs.push({
+        source_creative_id: sourceId,
+        source_name: sourceName,
+        target_creative_id: hubId,
+        target_name: hubName,
+      });
+      idToKey.set(`${sourceId}:${hubId}`, selectionKey("merge_candidate", item));
+    }
+    if (pairs.length > 0) setMergePreview({ pairs, idToKey });
+  };
 
   // --- 合并候选：归簇 + 分页 + 键盘焦点（P0b） ------------------------------
   const visibleMergeItems = useMemo(
@@ -1579,18 +1684,32 @@ export function ReviewInboxPanel({
           </button>
         </div>
       </div>
-      {observingPairsTotal > 0 ? (
-        <div className="flex px-5 pb-2">
-          <button
-            onClick={() => setShowObservations((open) => !open)}
-            aria-expanded={showObservations}
-            className="rounded-full bg-sky-50 px-2 py-1 text-[11px] font-medium text-sky-600 transition hover:bg-sky-100"
-          >
-            {t("inbox.observation.background").replace(
-              "{n}",
-              String(observingPairsTotal),
-            )}
-          </button>
+      {observingPairsTotal > 0 || aiSplitMerges.length > 0 ? (
+        <div className="flex flex-wrap gap-1.5 px-5 pb-2">
+          {observingPairsTotal > 0 ? (
+            <button
+              onClick={() => setShowObservations((open) => !open)}
+              aria-expanded={showObservations}
+              className="rounded-full bg-sky-50 px-2 py-1 text-[11px] font-medium text-sky-600 transition hover:bg-sky-100"
+            >
+              {t("inbox.observation.background").replace(
+                "{n}",
+                String(observingPairsTotal),
+              )}
+            </button>
+          ) : null}
+          {aiSplitMerges.length > 0 ? (
+            <button
+              onClick={() => setShowAiSplit((open) => !open)}
+              aria-expanded={showAiSplit}
+              className="rounded-full bg-neutral-100 px-2 py-1 text-[11px] font-medium text-neutral-600 transition hover:bg-neutral-200"
+            >
+              {t("inbox.merge.aiSplitPill").replace(
+                "{n}",
+                String(aiSplitMerges.length),
+              )}
+            </button>
+          ) : null}
         </div>
       ) : null}
       {data.observation_sync_status === "error" ? (
@@ -1718,6 +1837,37 @@ export function ReviewInboxPanel({
                 ) : null}
               </>
             )}
+          </section>
+        ) : null}
+        {showAiSplit && aiSplitMerges.length > 0 ? (
+          <section aria-label={t("inbox.merge.aiSplitTitle")}>
+            <p className="mb-1.5 flex items-center gap-1.5 px-2 text-xs font-semibold text-neutral-600">
+              <span className="h-2 w-2 rounded-full bg-neutral-400" />
+              {t("inbox.merge.aiSplitTitle")} · {aiSplitMerges.length}
+            </p>
+            <ul className="space-y-1">
+              {aiSplitMerges.map((item) => (
+                <li
+                  key={`ai-split-${item.creative_id}-${item.related_creative_id}`}
+                  className="rounded-xl bg-neutral-50/80 px-3 py-2"
+                >
+                  <button
+                    onClick={() =>
+                      item.creative_id && onSelectCreative(`creative:${item.creative_id}`)
+                    }
+                    className="w-full text-left"
+                  >
+                    <span className="line-clamp-2 block break-all text-sm font-medium leading-snug text-neutral-900">
+                      {inboxTitleLine(item, t)}
+                    </span>
+                    <span className="mt-0.5 line-clamp-2 block text-xs leading-relaxed text-neutral-500">
+                      {inboxReasonLine(item, t)}
+                    </span>
+                  </button>
+                  <MergeActions item={item} />
+                </li>
+              ))}
+            </ul>
           </section>
         ) : null}
         {total === 0 ? (
@@ -1956,6 +2106,17 @@ export function ReviewInboxPanel({
                     <div className="mx-2 mb-1.5 flex items-center gap-1">
                       <button
                         disabled={
+                          selectedInSection.length === 0 || mergeBatchMutation.isPending
+                        }
+                        onClick={() => openSelectedMergePreview([...selectedInSection])}
+                        className="rounded-md bg-emerald-50 px-1.5 py-0.5 text-[11px] font-medium text-emerald-700 transition hover:bg-emerald-100 disabled:opacity-40"
+                      >
+                        {mergeBatchMutation.isPending
+                          ? t("review.merge.batchMerging")
+                          : t("review.merge.batchMerge")}
+                      </button>
+                      <button
+                        disabled={
                           selectedInSection.length === 0 || rejectBatchMutation.isPending
                         }
                         onClick={() => setRejectPreview([...selectedInSection])}
@@ -1972,24 +2133,36 @@ export function ReviewInboxPanel({
                     {(mergePages[mergePageIndex] ?? []).map((cluster) => (
                       <div key={cluster.hubId} className="mb-1.5">
                         {cluster.items.length > 1 ? (
-                          // 连通分量簇：枢纽 creative 的多对一簇裁一次。
-                          // 簇级快捷操作只有"全部不是同一素材"（登记观察对、可逆）；
-                          // 产品决策：不做簇级并入（太危险）。
-                          <p className="mb-1 flex items-center justify-between gap-2 rounded-md bg-amber-50 px-2 py-1 text-[11px] font-medium text-amber-800">
-                            <span>
+                          <p className="mb-1 flex items-center justify-between gap-1.5 rounded-md bg-amber-50 px-2 py-1 text-[11px] font-medium text-amber-800">
+                            <span className="min-w-0 truncate">
                               {t("review.merge.clusterTitle")
                                 .replace("{name}", cluster.hubName)
                                 .replace("{n}", String(cluster.items.length))}
                             </span>
-                            <button
-                              disabled={rejectBatchMutation.isPending}
-                              onClick={() => setRejectPreview([...cluster.items])}
-                              className="shrink-0 rounded-md bg-white/70 px-1.5 py-0.5 text-[11px] font-medium text-amber-800 ring-1 ring-amber-300 transition hover:bg-white disabled:opacity-40"
-                            >
-                              {rejectBatchMutation.isPending
-                                ? t("review.merge.batchRejecting")
-                                : t("review.merge.clusterRejectAll")}
-                            </button>
+                            <span className="flex shrink-0 items-center gap-1">
+                              <button
+                                disabled={mergeBatchMutation.isPending}
+                                onClick={() =>
+                                  openClusterMergeIntoHub(
+                                    cluster.hubId,
+                                    cluster.hubName,
+                                    cluster.items,
+                                  )
+                                }
+                                className="rounded-md bg-emerald-500 px-1.5 py-0.5 text-[11px] font-medium text-white transition hover:bg-emerald-600 disabled:opacity-40"
+                              >
+                                {t("review.merge.clusterMergeIntoHub")}
+                              </button>
+                              <button
+                                disabled={rejectBatchMutation.isPending}
+                                onClick={() => setRejectPreview([...cluster.items])}
+                                className="rounded-md bg-white/70 px-1.5 py-0.5 text-[11px] font-medium text-amber-800 ring-1 ring-amber-300 transition hover:bg-white disabled:opacity-40"
+                              >
+                                {rejectBatchMutation.isPending
+                                  ? t("review.merge.batchRejecting")
+                                  : t("review.merge.clusterRejectAll")}
+                              </button>
+                            </span>
                           </p>
                         ) : null}
                         <ul className="space-y-1">
@@ -2124,6 +2297,85 @@ export function ReviewInboxPanel({
                     >
                       {familyBatchMutation.isPending
                         ? t("review.batch.confirming")
+                        : t("review.batch.confirm")}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </div>,
+            document.body,
+          )
+        : null}
+      {mergePreview
+        ? createPortal(
+            <div
+              className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 p-4"
+              onClick={() =>
+                mergeBatchMutation.isPending ? null : setMergePreview(null)
+              }
+            >
+              <div
+                className="flex max-h-[80vh] w-full max-w-md flex-col overflow-hidden rounded-xl bg-white shadow-xl"
+                onClick={(event) => event.stopPropagation()}
+              >
+                <div className="flex items-center justify-between px-4 py-3">
+                  <h3 className="text-sm font-semibold text-neutral-900">
+                    {t("review.merge.batchMergeTitle")}
+                  </h3>
+                  <button
+                    onClick={() => setMergePreview(null)}
+                    disabled={mergeBatchMutation.isPending}
+                    className="rounded p-0.5 text-neutral-400 transition hover:bg-black/5 hover:text-neutral-600 disabled:opacity-40"
+                    aria-label={t("common.close")}
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
+                </div>
+                <ul className="flex-1 space-y-1 overflow-y-auto px-4 pb-2">
+                  {mergePreview.pairs.map((pair) => (
+                    <li
+                      key={`${pair.source_creative_id}-${pair.target_creative_id}`}
+                      className="rounded-lg bg-emerald-50/70 px-2.5 py-1.5 text-xs font-medium text-neutral-800"
+                    >
+                      <span className="break-all">{pair.source_name}</span>
+                      <span className="mx-1 text-emerald-600">→</span>
+                      <span className="break-all">{pair.target_name}</span>
+                    </li>
+                  ))}
+                </ul>
+                <div className="border-t border-black/5 px-4 py-3">
+                  <p className="text-[11px] text-neutral-500">
+                    {t("review.merge.batchMergeSummary").replace(
+                      "{n}",
+                      String(mergePreview.pairs.length),
+                    )}
+                  </p>
+                  <p className="mt-1 text-[11px] leading-snug text-neutral-400">
+                    {t("review.merge.batchMergeNote")}
+                  </p>
+                  <div className="mt-2.5 flex items-center justify-end gap-1.5">
+                    <button
+                      onClick={() => setMergePreview(null)}
+                      disabled={mergeBatchMutation.isPending}
+                      className="rounded-md bg-neutral-100 px-2.5 py-1 text-[11px] font-medium text-neutral-500 transition hover:bg-neutral-200 disabled:opacity-40"
+                    >
+                      {t("review.batch.cancel")}
+                    </button>
+                    <button
+                      disabled={mergeBatchMutation.isPending}
+                      onClick={() =>
+                        mergeBatchMutation.mutate({
+                          pairs: mergePreview.pairs.map((p) => ({
+                            source_creative_id: p.source_creative_id,
+                            target_creative_id: p.target_creative_id,
+                          })),
+                          idToKey: mergePreview.idToKey,
+                        })
+                      }
+                      className="rounded-md bg-emerald-600 px-2.5 py-1 text-[11px] font-medium text-white transition hover:bg-emerald-700 disabled:opacity-40"
+                    >
+                      {mergeBatchMutation.isPending
+                        ? t("review.merge.batchMerging")
                         : t("review.batch.confirm")}
                     </button>
                   </div>

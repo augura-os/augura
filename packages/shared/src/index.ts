@@ -198,6 +198,7 @@ export type ReviewKind = "low_confidence" | "dna_unassigned" | "merge_candidate"
 export interface FamilyMember {
   id: string;
   name: string;
+  preview_asset_id?: string | null;
 }
 
 /** 智能建族提案负载（judge_suggestions kind="family_bootstrap"） */
@@ -313,6 +314,8 @@ export interface ReviewQueue {
   low_confidence: ReviewItem[];
   dna_unassigned: ReviewItem[];
   merge_candidates: ReviewItem[];
+  merge_candidates_total?: number;
+  ai_split_merges?: ReviewItem[];
   observation_pairs: ReviewItem[];
   observing_pairs_total: number;
   observation_sync_status: string;
@@ -742,6 +745,37 @@ export interface MergeRequest {
 export interface SplitRequest {
   creative_id: string;
   variant_ids: string[];
+}
+
+/** GET /graph/auto-merges 单条审计记录（支持一键拆分撤销）。 */
+export interface AutoMergeRecord {
+  id: string;
+  kind: "merge" | "cluster";
+  target_creative_id: string | null;
+  target_creative_name: string;
+  source_creative_name: string;
+  moved_variant_count: number;
+  evidence: string;
+  created_at: string;
+  undone_at: string | null;
+  undone_creative_id: string | null;
+  undo_reason: string;
+  can_undo: boolean;
+}
+
+/** GET /graph/auto-merges payload。 */
+export interface AutoMergeListResponse {
+  items: AutoMergeRecord[];
+  total_active: number;
+  total_variants_merged: number;
+  target_creative_count: number;
+}
+
+/** POST /graph/auto-merges/{id}/undo payload。 */
+export interface AutoMergeUndoResponse {
+  record: AutoMergeRecord;
+  restored_creative_id: string;
+  restored_creative_name: string;
 }
 
 /** POST /upload response — the created assets. */

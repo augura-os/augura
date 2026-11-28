@@ -28,6 +28,7 @@ ReviewKind = Literal[
 class FamilyMember(BaseModel):
     id: str
     name: str
+    preview_asset_id: str | None = None
 
 
 class FamilyProposal(BaseModel):
@@ -156,6 +157,8 @@ class ReviewQueue(BaseModel):
     merge_candidates: list[ReviewItem] = Field(default_factory=list)
     # 合并候选总对数（三通道合计去重；merge_candidates 只是前 merge_limit 条）
     merge_candidates_total: int = 0
+    # AI 判异并经二次复核确认（split）的边界带候选：自动折叠出主合并队列，可审计/推翻
+    ai_split_merges: list[ReviewItem] = Field(default_factory=list)
     # 默认仅含 actionable；后台观察只给数量，不进人工角标。
     observation_pairs: list[ReviewItem] = Field(default_factory=list)
     observing_pairs_total: int = 0

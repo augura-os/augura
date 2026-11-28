@@ -3,4 +3,4 @@
 Bumped at release time alongside the git tag.
 """
 
-APP_VERSION = "0.13.0"
+APP_VERSION = "0.14.0"

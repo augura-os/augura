@@ -56,11 +56,17 @@ def rebuild_mirror(db: Session, *, commit: bool = True) -> None:
     nodes: list[GraphNode] = []
     edges: list[GraphEdge] = []
     seen_node_ids: set[str] = set()
+    seen_edge_ids: set[str] = set()
 
     def add_node(node: GraphNode) -> None:
         if node.id not in seen_node_ids:
             seen_node_ids.add(node.id)
             nodes.append(node)
+
+    def add_edge(edge: GraphEdge) -> None:
+        if edge.id not in seen_edge_ids:
+            seen_edge_ids.add(edge.id)
+            edges.append(edge)
 
     for creative in creatives:
         creative_node_id = make_node_id("creative", creative.id)
@@ -83,7 +89,7 @@ def rebuild_mirror(db: Session, *, commit: bool = True) -> None:
                     ref_id=dna.id,
                 )
             )
-            edges.append(
+            add_edge(
                 GraphEdge(
                     id=make_edge_id(dna_node_id, "HAS_CREATIVE", creative_node_id),
                     source=dna_node_id,
@@ -103,7 +109,7 @@ def rebuild_mirror(db: Session, *, commit: bool = True) -> None:
                 ref_id=variant.id,
             )
         )
-        edges.append(
+        add_edge(
             GraphEdge(
                 id=make_edge_id(creative_node_id, "HAS_VARIANT", variant_node_id),
                 source=creative_node_id,
@@ -122,7 +128,7 @@ def rebuild_mirror(db: Session, *, commit: bool = True) -> None:
                     ref_id=asset.id,
                 )
             )
-            edges.append(
+            add_edge(
                 GraphEdge(
                     id=make_edge_id(variant_node_id, "HAS_ASSET", asset_node_id),
                     source=variant_node_id,
@@ -144,7 +150,7 @@ def rebuild_mirror(db: Session, *, commit: bool = True) -> None:
         add_node(
             GraphNode(id=tag_node_id, type="tag", label=tag.name, ref_id=tag.id)
         )
-        edges.append(
+        add_edge(
             GraphEdge(
                 id=make_edge_id(asset_node_id, "HAS_TAG", tag_node_id),
                 source=asset_node_id,
@@ -156,7 +162,7 @@ def rebuild_mirror(db: Session, *, commit: bool = True) -> None:
     for derivation in db.scalars(select(VariantDerivation)).all():
         source_id = make_node_id("variant", derivation.source_variant_id)
         target_id = make_node_id("variant", derivation.target_variant_id)
-        edges.append(
+        add_edge(
             GraphEdge(
                 id=make_edge_id(source_id, "DERIVED_FROM", target_id),
                 source=source_id,

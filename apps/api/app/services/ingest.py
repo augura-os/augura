@@ -17,6 +17,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from fastapi import UploadFile
+from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.config import Settings
@@ -58,6 +59,29 @@ class IngestOutcome:
     imported_excel: bool = False
 
 
+def _lock_filenames(db: Session, filenames: list[str]) -> None:
+    """按排序后的文件名加 Postgres 事务级咨询锁，序列化同名并发上传。
+
+    防止前端重复提交或双标签页并发上传同一文件时，在各自写入 MinIO 与
+    INSERT 提交前同时通过 existing_filenames() 查重（TOCTOU 竞态）。
+    排序加锁避免多文件批内互相等待成环；锁随事务 commit/rollback 自动释放。
+    """
+    unique_names = sorted({name for name in filenames if name})
+    if not unique_names:
+        return
+    try:
+        dialect = db.get_bind().dialect.name
+    except Exception:  # noqa: BLE001 — 无绑定 dialect 时降级跳过
+        return
+    if dialect != "postgresql":
+        return
+    for name in unique_names:
+        db.execute(
+            text("SELECT pg_advisory_xact_lock(hashtext(:key))"),
+            {"key": f"augura:upload:{name}"},
+        )
+
+
 def ingest_files(
     db: Session,
     settings: Settings,
@@ -76,11 +100,12 @@ def ingest_files(
     job_repo = JobRepository(db)
     outcome = IngestOutcome()
 
-    # Upload dedup: exact filename match against the library and within the
-    # batch itself — duplicates are skipped, never re-analyzed or re-stored.
-    existing = asset_repo.existing_filenames(
-        [upload.filename or "" for upload in files]
-    )
+    # Upload dedup: lock filenames across concurrent requests first, then
+    # exact filename match against the library and within the batch itself —
+    # duplicates are skipped, never re-analyzed or re-stored.
+    incoming_names = [upload.filename or "" for upload in files]
+    _lock_filenames(db, incoming_names)
+    existing = asset_repo.existing_filenames(incoming_names)
     batch_seen: set[str] = set()
 
     for upload in files:

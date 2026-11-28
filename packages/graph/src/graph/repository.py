@@ -20,7 +20,9 @@ from typing import Literal, Sequence, TypedDict, cast
 from neo4j import Driver, GraphDatabase
 
 NodeType = Literal["creative", "variant", "asset", "tag", "dna"]
-EdgeType = Literal["HAS_VARIANT", "HAS_ASSET", "HAS_TAG", "SIMILAR_TO", "HAS_CREATIVE", "DERIVED_FROM"]
+EdgeType = Literal[
+    "HAS_VARIANT", "HAS_ASSET", "HAS_TAG", "SIMILAR_TO", "HAS_CREATIVE", "DERIVED_FROM"
+]
 
 _NODE_LABELS: dict[NodeType, str] = {
     "creative": "Creative",
@@ -458,33 +460,44 @@ class GraphRepository:
         """Read the full graph as ``{nodes, edges}`` for React Flow."""
         nodes: list[GraphNodeDict] = []
         edges: list[GraphEdgeDict] = []
+        seen_nodes: set[str] = set()
+        seen_edges: set[str] = set()
         with self._driver.session() as session:
             node_records = session.run(
                 "MATCH (n) "
                 "WHERE n:Creative OR n:Variant OR n:Asset OR n:Tag OR n:CreativeDNA "
-                "RETURN n.id AS id, n.type AS type, n.label AS label, "
+                "RETURN DISTINCT n.id AS id, n.type AS type, n.label AS label, "
                 "n.ref_id AS ref_id"
             )
             for record in node_records:
+                node_id = cast(str, record["id"])
+                if node_id in seen_nodes:
+                    continue
+                seen_nodes.add(node_id)
                 nodes.append(
                     GraphNodeDict(
-                        id=cast(str, record["id"]),
+                        id=node_id,
                         type=cast(str, record["type"]),
                         label=cast(str, record["label"] or ""),
                         ref_id=cast(str, record["ref_id"]),
                     )
                 )
             edge_records = session.run(
-                "MATCH (a)-[r:HAS_VARIANT|HAS_ASSET|HAS_TAG|SIMILAR_TO|HAS_CREATIVE|DERIVED_FROM]->(b) "
-                "RETURN a.id AS source, b.id AS target, type(r) AS type"
+                "MATCH (a)-[r:HAS_VARIANT|HAS_ASSET|HAS_TAG|SIMILAR_TO|"
+                "HAS_CREATIVE|DERIVED_FROM]->(b) "
+                "RETURN DISTINCT a.id AS source, b.id AS target, type(r) AS type"
             )
             for record in edge_records:
                 source = cast(str, record["source"])
                 target = cast(str, record["target"])
                 edge_type = cast(str, record["type"])
+                edge_id = make_edge_id(source, cast(EdgeType, edge_type), target)
+                if edge_id in seen_edges:
+                    continue
+                seen_edges.add(edge_id)
                 edges.append(
                     GraphEdgeDict(
-                        id=make_edge_id(source, cast(EdgeType, edge_type), target),
+                        id=edge_id,
                         source=source,
                         target=target,
                         type=edge_type,

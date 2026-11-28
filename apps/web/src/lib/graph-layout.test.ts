@@ -132,5 +132,24 @@ describe("buildFlowGraph density", () => {
     // HAS_ASSET / HAS_TAG edges never enter compact mode
     expect(compact.edges.find((e) => e.id === "e2")).toBeUndefined();
     expect(compact.edges.find((e) => e.id === "e3")).toBeUndefined();
+    expect(
+      compact.nodes.find((n) => n.id === "variant:v1")?.data.hideSourceHandle,
+    ).toBe(true);
+  });
+
+  it("deduplicates duplicate edge ids and drops dangling edges in full mode", () => {
+    const dirtyGraph: GraphResponse = {
+      nodes: [
+        { id: "creative:c1", type: "creative", label: "c1", ref_id: "c1" },
+        { id: "variant:v1", type: "variant", label: "v1", ref_id: "v1" },
+      ],
+      edges: [
+        { id: "dup", source: "creative:c1", target: "variant:v1", type: "HAS_VARIANT" },
+        { id: "dup", source: "creative:c1", target: "variant:v1", type: "HAS_VARIANT" },
+        { id: "dangling", source: "variant:v1", target: "asset:missing", type: "HAS_ASSET" },
+      ],
+    };
+    const full = buildFlowGraph(dirtyGraph, undefined, "full");
+    expect(full.edges.map((e) => e.id)).toEqual(["dup"]);
   });
 });

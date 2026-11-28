@@ -61,8 +61,12 @@ function GraphCardNodeInner({ id, data }: NodeProps<FlowNodeData>) {
           ) : null}
         </div>
       )}
-      <Handle type="target" position={Position.Left} isConnectable={false} />
-      <Handle type="source" position={Position.Right} isConnectable={false} />
+      {!data.hideTargetHandle ? (
+        <Handle type="target" position={Position.Left} isConnectable={false} />
+      ) : null}
+      {!data.hideSourceHandle ? (
+        <Handle type="source" position={Position.Right} isConnectable={false} />
+      ) : null}
     </div>
   );
 }

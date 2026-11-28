@@ -161,6 +161,7 @@ export default function CreativeGraphPage() {
           </div>
         ) : (
           <ReactFlow
+            key={`${density}-${showArchived}`}
             nodes={flowNodes}
             edges={flowEdges}
             nodeTypes={nodeTypes}
@@ -188,7 +189,9 @@ export default function CreativeGraphPage() {
         <div className="pointer-events-none absolute bottom-4 left-4 top-4 flex flex-col items-start gap-2">
           <div className="rounded-lg border border-[#e5e5e5] bg-white px-3 py-2">
           <div className="flex items-center gap-3">
-            {LEGEND.map(({ type, labelKey }) => (
+            {LEGEND.filter(
+              ({ type }) => density === "full" || (type !== "asset" && type !== "tag"),
+            ).map(({ type, labelKey }) => (
               <span key={type} className="flex items-center gap-1.5 text-xs text-neutral-600">
                 <span className={cn("h-2 w-2 rounded-full", NODE_DOT_CLASS[type])} />
                 {t(labelKey)}

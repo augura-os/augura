@@ -6,6 +6,8 @@ export interface FlowNodeData {
   nodeType: GraphNodeType;
   refId: string;
   isNew?: boolean;
+  hideSourceHandle?: boolean;
+  hideTargetHandle?: boolean;
 }
 
 /**
@@ -242,6 +244,8 @@ export function buildFlowGraph(
         nodeType: node.type,
         refId: node.ref_id,
         isNew,
+        hideTargetHandle: node.type === "dna",
+        hideSourceHandle: compact ? node.type === "variant" : node.type === "tag",
       },
       sourcePosition: Position.Right,
       targetPosition: Position.Left,
@@ -250,16 +254,16 @@ export function buildFlowGraph(
   });
 
   const nodeIds = new Set(nodes.map((node) => node.id));
+  const seenEdgeIds = new Set<string>();
   const edges: Edge[] = graph.edges
-    .filter(
-      (edge) =>
-        !excluded.has(edge.source) &&
-        !excluded.has(edge.target) &&
-        (!compact ||
-          (COMPACT_EDGE_TYPES.has(edge.type) &&
-            nodeIds.has(edge.source) &&
-            nodeIds.has(edge.target))),
-    )
+    .filter((edge) => {
+      if (excluded.has(edge.source) || excluded.has(edge.target)) return false;
+      if (!nodeIds.has(edge.source) || !nodeIds.has(edge.target)) return false;
+      if (compact && !COMPACT_EDGE_TYPES.has(edge.type)) return false;
+      if (seenEdgeIds.has(edge.id)) return false;
+      seenEdgeIds.add(edge.id);
+      return true;
+    })
     .map((edge) => ({
       id: edge.id,
       source: edge.source,

@@ -14,6 +14,7 @@ import {
   fetchObservations,
   getLabAnalysis,
   mergeCreativesBulk,
+  testAiConnection,
   undoAutoMerge,
 } from "./api";
 
@@ -162,5 +163,21 @@ describe("auto-merge audit API", () => {
       { pairs: [{ source_creative_id: "c-2", target_creative_id: "c-1" }] },
       { headers: { "Idempotency-Key": "idem-1" }, timeout: 300000 },
     );
+  });
+
+  it("posts draft credentials on testAiConnection without saving", async () => {
+    mocks.post.mockResolvedValue({
+      data: { success: true, message: "", data: { ok: true, message: "ok" } },
+    });
+    await testAiConnection({
+      vision_model: "kimi-for-coding",
+      base_url: "https://api.kimi.com/coding/v1",
+      api_key: "sk-kimi-draft",
+    });
+    expect(mocks.post).toHaveBeenCalledWith("/settings/ai/test", {
+      vision_model: "kimi-for-coding",
+      base_url: "https://api.kimi.com/coding/v1",
+      api_key: "sk-kimi-draft",
+    });
   });
 });

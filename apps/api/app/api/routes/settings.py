@@ -60,6 +60,7 @@ from app.services.settings import (
     SCORE_WEIGHT_FRESHNESS_SETTING,
     SCORE_WEIGHT_PERFORMANCE_SETTING,
     VISION_MODEL_SETTING,
+    AIConfig,
     list_provider_models,
     mask_api_key,
     resolve_ai_config,
@@ -376,9 +377,32 @@ def list_ai_models(db: DbDep, settings: SettingsDep) -> Envelope[AiModelsInfo]:
 def test_ai_connection(
     payload: AiTestRequest, db: DbDep, settings: SettingsDep
 ) -> Envelope[AiTestResult]:
-    """连接测试：/models 验证 key+URL；带 vision_model 时验证它在列表中。"""
+    """连接测试：支持验证草稿（api_key/base_url/vision_model）或已保存配置，不写库。"""
+    saved = resolve_ai_config(db, settings)
+    base_url = saved.base_url
+    if payload.base_url is not None and payload.base_url.strip():
+        candidate_url = payload.base_url.strip().rstrip("/")
+        if not candidate_url.startswith(("http://", "https://")):
+            raise ApiError(
+                400,
+                "base_url 必须以 http:// 或 https:// 开头",
+                code="settings_base_url_scheme",
+            )
+        base_url = candidate_url
+    api_key = (
+        payload.api_key.strip()
+        if payload.api_key is not None and payload.api_key.strip()
+        else saved.api_key
+    )
+    effective = AIConfig(
+        api_key=api_key,
+        base_url=base_url,
+        vision_model=saved.vision_model,
+        embedding_model=saved.embedding_model,
+        judge_temperature=saved.judge_temperature,
+    )
     result = test_provider_connection(
-        resolve_ai_config(db, settings),
+        effective,
         vision_model=(payload.vision_model or "").strip() or None,
     )
     return ok(

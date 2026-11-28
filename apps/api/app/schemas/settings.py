@@ -66,9 +66,11 @@ class AiModelsInfo(BaseModel):
 
 
 class AiTestRequest(BaseModel):
-    """POST /settings/ai/test：可选带 vision_model 验证其在列表中。"""
+    """POST /settings/ai/test：支持传表单草稿（api_key/base_url/vision_model）实时测试，不写库。"""
 
     vision_model: str | None = None
+    api_key: str | None = None
+    base_url: str | None = None
 
 
 class AiTestResult(BaseModel):

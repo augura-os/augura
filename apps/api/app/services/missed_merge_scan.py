@@ -53,7 +53,9 @@ from app.services.merge_measure import (
     first_video_asset,
     measure_pair_evidence,
 )
-from app.services.settings import AIConfig, resolve_ai_config
+from app.services.settings import AIConfig, resolve_ai_config, resolve_genre
+
+_DEFAULT_JUDGE_PAIR = judge_pair
 
 logger = logging.getLogger(__name__)
 
@@ -419,6 +421,7 @@ def scan_missed_merges(
     )
 
     analysis_evidence = _analysis_evidence(db)
+    project_genre = resolve_genre(db)
     card_cache: dict = SharedCardCache()  # 批次内 + 跨任务有效卡片缓存
     alive = set(db.scalars(select(Creative.id)).all())
     for pair in pairs:
@@ -433,12 +436,21 @@ def scan_missed_merges(
         # 缺分析的 creative 给空证据：judge_pair 内所有视角弃权 → 自然灰区
         evidence_a = analysis_evidence.get(pair.left.id) or PairEvidence()
         evidence_b = analysis_evidence.get(pair.right.id) or PairEvidence()
-        judgement = judge_pair(
-            config,
-            evidence_a=evidence_a,
-            evidence_b=evidence_b,
-            card_cache=card_cache,
-        )
+        if judge_pair is _DEFAULT_JUDGE_PAIR:
+            judgement = judge_pair(
+                config,
+                evidence_a=evidence_a,
+                evidence_b=evidence_b,
+                card_cache=card_cache,
+                project_genre=project_genre,
+            )
+        else:
+            judgement = judge_pair(
+                config,
+                evidence_a=evidence_a,
+                evidence_b=evidence_b,
+                card_cache=card_cache,
+            )
         if judgement is None:
             stats.no_ruling += 1
             emit("       判定: 无（LLM 不可用、打卡失败或骨架库外新结构）")

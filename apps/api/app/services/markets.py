@@ -63,6 +63,18 @@ DEFAULT_GENERIC_TOKENS = {
     "game", "sim",
 }
 
+# 按项目品类（project_category）追加的通用停用词，避免跨品类（二合/三消/RPG）因共有词虚高
+GENRE_GENERIC_TOKENS: dict[str, set[str]] = {
+    "casual_slg": {"slg", "war", "kingdom", "empire", "tribe", "camp", "survival"},
+    "idle_tycoon": {"idle", "tycoon", "factory", "shop", "store", "manager", "coin", "cash"},
+    "merge2": {"merge", "merge2", "mansion", "combine", "order", "kitchen", "renovate"},
+    "match3": {"match", "match3", "puzzle", "blast", "tile", "crush", "level", "jam", "sort"},
+    "rpg": {
+        "rpg", "hero", "heroes", "boss", "raid", "gacha",
+        "ssr", "summon", "guild", "gear", "level",
+    },
+}
+
 
 def resolve_market_prefixes(db: Session | None = None) -> tuple[str, ...]:
     if db is not None:
@@ -77,6 +89,9 @@ def resolve_market_prefixes(db: Session | None = None) -> tuple[str, ...]:
 def resolve_generic_tokens(db: Session | None = None) -> set[str]:
     tokens = set(DEFAULT_GENERIC_TOKENS)
     if db is not None:
+        from app.services.settings import resolve_genre
+
+        tokens |= GENRE_GENERIC_TOKENS.get(resolve_genre(db), set())
         raw = SettingsRepository(db).get(GENERIC_TOKENS_SETTING)
         if raw:
             tokens |= {t.strip().lower() for t in raw.split(",") if t.strip()}

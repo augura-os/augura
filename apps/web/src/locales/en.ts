@@ -83,6 +83,12 @@ export const en: Record<string, string> = {
   "onboarding.genre.other.desc": "Not sure yet",
   "onboarding.decideLater": "Decide later",
   "onboarding.saveAndStart": "Save and start",
+  "onboarding.nextStepAi": "Next: Configure AI provider",
+  "onboarding.aiStepTitle": "Configure vision model API",
+  "onboarding.aiStepIntro": "Paste an OpenAI / Kimi compatible API key to enable video analysis, and click Test connection to verify.",
+  "onboarding.back": "Back",
+  "onboarding.skipAi": "Skip for now",
+  "onboarding.saveAndUpload": "Save & upload creatives",
 
   // --- Daily Brief (RecommendationPanel) ---
   "brief.title": "Daily Brief",
@@ -571,6 +577,10 @@ export const en: Record<string, string> = {
   "upload.fbNoteB":
     " (Chinese-language dashboards can be imported, but are not used as the basis for the Daily Brief).",
   "upload.viewUploaded": "View {n} uploaded file{s} in Assets →",
+  "upload.goGraph": "Open Creative Graph & inbox →",
+  "upload.missingAiKey": "No AI API key configured yet: files can still be uploaded, but analysis starts once you add a key.",
+  "upload.goSettings": "Configure AI key →",
+  "upload.detectedPrefixes": "New market prefixes detected in filenames (enable to auto-merge regional pairs):",
   "upload.clearList": "Clear list",
   "upload.tooLarge": "File exceeds the {n} size limit",
   "upload.maxSizeNote": "Maximum size per file: {n}.",

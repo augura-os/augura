@@ -42,7 +42,9 @@ from app.services.merge_measure import (
     MIN_ALIGNED_FRACTION_FOR_AUTO,
     measure_pair_evidence,
 )
-from app.services.settings import AIConfig
+from app.services.settings import AIConfig, resolve_genre
+
+_DEFAULT_JUDGE_PAIR = judge_pair
 
 logger = logging.getLogger(__name__)
 
@@ -157,6 +159,7 @@ def run_merge_judgements(
         and (SettingsRepository(db).get("merge_auto_enabled") or "true") != "false"  # 默认开
     )
     candidates = review_service.merge_candidate_items(db)
+    project_genre = resolve_genre(db)
     card_cache: dict = SharedCardCache()  # 批次内 + 跨任务有效卡片缓存
     for item in candidates:
         try:
@@ -187,12 +190,21 @@ def run_merge_judgements(
                 analyses[cid] = evidence_from_analysis(row._asdict())
             if len(analyses) != 2:
                 continue
-            judgement = judge_pair(
-                config,
-                evidence_a=analyses[item.creative_id],
-                evidence_b=analyses[item.related_creative_id],
-                card_cache=card_cache,
-            )
+            if judge_pair is _DEFAULT_JUDGE_PAIR:
+                judgement = judge_pair(
+                    config,
+                    evidence_a=analyses[item.creative_id],
+                    evidence_b=analyses[item.related_creative_id],
+                    card_cache=card_cache,
+                    project_genre=project_genre,
+                )
+            else:
+                judgement = judge_pair(
+                    config,
+                    evidence_a=analyses[item.creative_id],
+                    evidence_b=analyses[item.related_creative_id],
+                    card_cache=card_cache,
+                )
             if judgement is None:
                 continue
             verdict = "merge" if judgement.same_creative else "split"

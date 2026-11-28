@@ -22,6 +22,7 @@ DB_NAME = "augura_migration_test"
 EXPECTED_TABLES = {
     "analysis_jobs",
     "analysis_results",
+    "auto_merge_records",
     "creative_assets",
     "creative_diagnoses",
     "creative_variants",

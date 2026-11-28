@@ -6,6 +6,8 @@ import type {
   ApiResponse,
   AssetDetail,
   AssetListItem,
+  AutoMergeListResponse,
+  AutoMergeUndoResponse,
   CreateDiagnosisRequest,
   Derivation,
   DerivationFactor,
@@ -71,6 +73,29 @@ export function linkSimilar(body: {
 
 export function splitCreative(body: SplitRequest): Promise<unknown> {
   return unwrap(apiClient.post<ApiResponse<unknown>>("/graph/split", body));
+}
+
+export function fetchAutoMerges(
+  hours = 72,
+  includeUndone = false,
+): Promise<AutoMergeListResponse> {
+  return unwrap(
+    apiClient.get<ApiResponse<AutoMergeListResponse>>("/graph/auto-merges", {
+      params: { hours, include_undone: includeUndone },
+    }),
+  );
+}
+
+export function undoAutoMerge(
+  recordId: string,
+  reason = "",
+): Promise<AutoMergeUndoResponse> {
+  return unwrap(
+    apiClient.post<ApiResponse<AutoMergeUndoResponse>>(
+      `/graph/auto-merges/${recordId}/undo`,
+      { reason },
+    ),
+  );
 }
 
 // --- Creatives ---------------------------------------------------------------
@@ -187,6 +212,7 @@ export type BatchItemReason =
   | "not_found"
   | "already_done"
   | "conflict"
+  | "blocked"
   | "error"
   | null;
 
@@ -288,6 +314,20 @@ export function linkSimilarBulk(
   return unwrap(
     apiClient.post<ApiResponse<BatchResponse>>(
       "/graph/similar/bulk",
+      { pairs },
+      { headers: { "Idempotency-Key": idempotencyKey }, timeout: 300000 },
+    ),
+  );
+}
+
+/** POST /graph/merge/bulk — 批量合并创意（source_creative_id 并入 target_creative_id）。 */
+export function mergeCreativesBulk(
+  pairs: Array<{ source_creative_id: string; target_creative_id: string }>,
+  idempotencyKey: string,
+): Promise<BatchResponse> {
+  return unwrap(
+    apiClient.post<ApiResponse<BatchResponse>>(
+      "/graph/merge/bulk",
       { pairs },
       { headers: { "Idempotency-Key": idempotencyKey }, timeout: 300000 },
     ),

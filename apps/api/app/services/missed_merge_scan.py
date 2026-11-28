@@ -64,6 +64,10 @@ ANALYSIS_JACCARD_MIN = 0.25
 VISUAL_OVERLAP_MIN = 0.3
 # 帧哈希 Hamming ≤ 此值视为同帧（与 variant_diff 对齐阈值一致）
 MAX_HAMMING_SAME_FRAME = 10
+# 仅由向量通道召回（无文本/分析/视觉召回）且视频对齐率低于此门槛 + 无确定性
+# 裂变因子时，视为 DNA 同机制不同创意的假合并团簇（anti-clique guard），不写入
+# Creative 合并建议
+MIN_EMBEDDING_ONLY_SUGGEST_ALIGNMENT = 0.15
 
 
 @dataclass
@@ -99,8 +103,19 @@ class ScanStats:
     no_ruling: int = 0
     merged: int = 0
     suggested: int = 0
+    suppressed_embedding_only: int = 0
     orphans_cleaned: int = 0
     skipped_pairs: list[str] = field(default_factory=list)
+
+
+def _is_embedding_only_recall(pair: RecallPair) -> bool:
+    """仅命中第 4 路向量近邻、未命中文本/分析/视觉任一通道。"""
+    return (
+        pair.text_score is None
+        and pair.analysis_score is None
+        and pair.visual_score is None
+        and pair.embedding_score is not None
+    )
 
 
 def _analysis_texts(db: Session) -> dict[str, str]:
@@ -449,9 +464,10 @@ def scan_missed_merges(
         stats.judged_merge += 1
         alignment: float | None = None
         factor: str | None = None
+        is_embedding_only = _is_embedding_only_recall(pair)
         # v4 的 same_creative 已要求双卡完整且代码规则判同；
-        # votes 是旧三视角的展示字段，不能再作为自动执行门槛。
-        if auto_merge:
+        # 仅当需要自动执行门禁检查或需要抑制纯向量低视觉重合假阳性时才测视频证据。
+        if auto_merge or is_embedding_only:
             evidence_pair = measure_pair_evidence(
                 db, settings, pair.left.id, pair.right.id
             )
@@ -472,7 +488,7 @@ def scan_missed_merges(
             try:
                 merge_ops.merge_creatives(
                     db, settings, pair.right.id, pair.left.id,
-                    auto=True, commit=False,
+                    auto=True, commit=False, evidence=evidence_channel,
                 )
             except merge_ops.MergeBlocked as exc:
                 emit(f"       blocked: {exc}")
@@ -491,6 +507,28 @@ def scan_missed_merges(
                 if commit:
                     db.commit()  # 对级短事务：合并结果立即落库释放行锁
                 continue
+        if (
+            is_embedding_only
+            and alignment is not None
+            and alignment < MIN_EMBEDDING_ONLY_SUGGEST_ALIGNMENT
+            and factor is None
+        ):
+            stats.suppressed_embedding_only += 1
+            if not dry_run:
+                delete_suggestion(
+                    db, kind="merge_pair",
+                    left_id=pair.left.id, right_id=pair.right.id,
+                )
+                delete_suggestion(
+                    db, kind="merge_pair",
+                    left_id=pair.right.id, right_id=pair.left.id,
+                )
+                if commit:
+                    db.commit()
+            emit(
+                f"       判定: 抑制纯向量低视觉重合候选（对齐 {alignment:.0%}）"
+            )
+            continue
         if not dry_run:
             upsert_suggestion(
                 db, kind="merge_pair", left_id=pair.left.id,
@@ -506,6 +544,41 @@ def scan_missed_merges(
     if commit:
         db.commit()  # 收尾：孤儿清理等零散写入（零召回对时也要落库）
     return stats
+
+
+def _is_embedding_only_suggestion_reason(reason: str) -> bool:
+    """历史 scanner_recall 建议若仅由向量通道召回（含 向量 且无 文本/分析/视觉）。"""
+    if "（向量 " not in reason:
+        return False
+    return not any(token in reason for token in ("文本 ", "分析 ", "视觉 "))
+
+
+def prune_zero_visual_embedding_suggestions(
+    db: Session, settings: Settings
+) -> int:
+    """清理历史纯向量召回且视频视觉低重合的 merge 假阳性建议（anti-clique 补扫）。"""
+    pruned = 0
+    rows = list(
+        db.scalars(
+            select(JudgeSuggestion).where(
+                JudgeSuggestion.kind == "merge_pair",
+                JudgeSuggestion.verdict == "merge",
+            )
+        ).all()
+    )
+    for row in rows:
+        if not row.right_id or not _is_embedding_only_suggestion_reason(row.reason or ""):
+            continue
+        evidence = measure_pair_evidence(db, settings, row.left_id, row.right_id)
+        if evidence is None:
+            continue
+        alignment, factor = evidence
+        if alignment < MIN_EMBEDDING_ONLY_SUGGEST_ALIGNMENT and factor is None:
+            db.delete(row)
+            pruned += 1
+    if pruned:
+        db.flush()
+    return pruned
 
 
 def scan_for_creative(

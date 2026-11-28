@@ -23,6 +23,7 @@ import {
 import { useGraphStore } from "../stores/graphStore";
 import { GraphCardNode } from "../components/graph/GraphCardNode";
 import { GraphNodePanel } from "../components/graph/GraphNodePanel";
+import { AutoMergeAuditDrawer } from "../components/graph/AutoMergeAuditDrawer";
 import { MergeBar } from "../components/graph/MergeBar";
 import { RecommendationPanel } from "../components/graph/RecommendationPanel";
 import { ReviewInboxPanel } from "../components/graph/ReviewInboxPanel";
@@ -240,9 +241,10 @@ export default function CreativeGraphPage() {
           <RecommendationPanel onSelect={selectNode} />
         </div>
 
-        {/* Merge bar */}
-        <div className="pointer-events-none absolute inset-x-0 top-4 flex justify-center">
+        {/* Top center: Merge bar + recent auto-merge status banner & undo drawer */}
+        <div className="pointer-events-none absolute inset-x-0 top-4 flex flex-col items-center gap-2">
           {data ? <MergeBar graph={data} /> : null}
+          <AutoMergeAuditDrawer onSelectCreative={selectNode} />
         </div>
 
         {/* Human review inbox (GPT dialogue vol.7 review queue) */}

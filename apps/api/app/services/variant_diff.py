@@ -55,6 +55,8 @@ class VariantDiff:
     resolution_changed: bool = False
     duration_diff_sec: float = 0.0  # target - source（有符号）
     audio_same: bool | None = None  # None = 未测（无 fpcalc）
+    longest_contiguous_run_sec: float = 0.0  # 最长连续无中断匹配段时长（秒）
+    center_crop_matched: bool = False  # 是否通过中心方形裁剪通道完成高置信对齐
 
 
 def probe_metadata(video_path: str) -> VideoMeta:
@@ -91,8 +93,21 @@ def probe_metadata(video_path: str) -> VideoMeta:
     return VideoMeta(width=width, height=height, duration=duration, has_audio=has_audio)
 
 
-def frame_phash_sequence(video_path: str, fps: float = 1.0) -> list[int]:
-    """ffmpeg 低帧率抽帧到临时目录 + imagehash.phash，返回 64 位整数序列。"""
+def _center_square(img: Image.Image) -> Image.Image:
+    """裁剪画面中心最大正方形区域，抵抗横竖裁切/上下遮幅贴片带来的全图 pHash 失真。"""
+    w, h = img.size
+    side = min(w, h)
+    if side <= 0 or (w == side and h == side):
+        return img
+    left = (w - side) // 2
+    top = (h - side) // 2
+    return img.crop((left, top, left + side, top + side))
+
+
+def frame_phash_sequences(
+    video_path: str, fps: float = 1.0
+) -> tuple[list[int], list[int]]:
+    """一次 ffmpeg 抽帧同时计算全画幅与中心方形裁剪 64 位 pHash 序列。"""
     tmp_dir = Path(tempfile.mkdtemp(prefix="phash-"))
     try:
         pattern = str(tmp_dir / "f%05d.jpg")
@@ -103,9 +118,21 @@ def frame_phash_sequence(video_path: str, fps: float = 1.0) -> list[int]:
         frames = sorted(tmp_dir.glob("f*.jpg"))
         if result.returncode != 0 or not frames:
             raise RuntimeError(f"ffmpeg 低帧率抽帧失败: {result.stderr.strip()[-300:]}")
-        return [int(str(imagehash.phash(Image.open(path))), 16) for path in frames]
+        full_hashes: list[int] = []
+        crop_hashes: list[int] = []
+        for path in frames:
+            with Image.open(path) as img:
+                full_hashes.append(int(str(imagehash.phash(img)), 16))
+                crop_hashes.append(int(str(imagehash.phash(_center_square(img))), 16))
+        return full_hashes, crop_hashes
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
+
+
+def frame_phash_sequence(video_path: str, fps: float = 1.0) -> list[int]:
+    """ffmpeg 低帧率抽帧到临时目录 + imagehash.phash，返回全画幅 64 位整数序列。"""
+    full_hashes, _crop_hashes = frame_phash_sequences(video_path, fps)
+    return full_hashes
 
 
 def _hamming(a: int, b: int) -> int:
@@ -168,12 +195,64 @@ def align_sequences(
     if run_start is not None:
         divergent.append((float(run_start), float(best_pairs[-1][0] + 1)))
 
+    max_run = 1
+    curr_run = 1
+    for prev, curr in zip(best_pairs, best_pairs[1:]):
+        if curr[0] == prev[0] + 1:
+            curr_run += 1
+            if curr_run > max_run:
+                max_run = curr_run
+        else:
+            curr_run = 1
+
     return VariantDiff(
         aligned_fraction=aligned_fraction,
         unmatched_prefix_sec=float(first_target),
         unmatched_suffix_sec=float(m - 1 - last_target),
         divergent_segments=divergent,
+        longest_contiguous_run_sec=float(max_run),
     )
+
+
+def align_with_center_crop(
+    full_a: list[int],
+    full_b: list[int],
+    crop_a: list[int],
+    crop_b: list[int],
+    *,
+    max_hamming: int = DEFAULT_MAX_HAMMING,
+    min_crop_aligned: float = 0.70,
+    max_crop_divergent: int = 2,
+) -> VariantDiff:
+    """全画幅对齐与中心裁剪对齐双通道：仅当中心裁剪显著更高且结构干净时采用裁剪通道。"""
+    diff = align_sequences(full_a, full_b, max_hamming)
+    crop_diff = align_sequences(crop_a, crop_b, max_hamming)
+    if (
+        crop_diff.aligned_fraction > diff.aligned_fraction
+        and crop_diff.aligned_fraction >= min_crop_aligned
+        and len(crop_diff.divergent_segments) <= max_crop_divergent
+    ):
+        crop_diff.center_crop_matched = True
+        return crop_diff
+    return diff
+
+
+def measure_pair_with_crop(
+    source_path: str, target_path: str, fps: float = 1.0
+) -> tuple[VideoMeta, VideoMeta, VariantDiff]:
+    """元数据 + 全画幅/中心裁剪双通道对齐（聚类与合并共用的升级测量入口）。"""
+    source_meta = probe_metadata(source_path)
+    target_meta = probe_metadata(target_path)
+    full_a, crop_a = frame_phash_sequences(source_path, fps)
+    full_b, crop_b = frame_phash_sequences(target_path, fps)
+    diff = align_with_center_crop(full_a, full_b, crop_a, crop_b)
+    if source_meta.width and target_meta.width:
+        diff.resolution_changed = (source_meta.width, source_meta.height) != (
+            target_meta.width,
+            target_meta.height,
+        )
+    diff.duration_diff_sec = target_meta.duration - source_meta.duration
+    return source_meta, target_meta, diff
 
 
 def audio_fingerprint_same(source_path: str, target_path: str) -> bool | None:

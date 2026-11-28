@@ -228,6 +228,7 @@ def run_merge_judgements(
                             item.creative_id,
                             auto=True,
                             commit=False,  # 随本对条目级事务由下方统一提交（F2 契约）
+                            evidence=channel,
                         )
                     except merge_ops.MergeBlocked as exc:
                         logger.warning("blocked %s :: %s", item.title[:50], exc)
@@ -333,6 +334,16 @@ def run_post_analysis(
 
     note_analysis_completed(db)
     spawn_consolidation_async(settings, config)
+    try:
+        from app.services.family_bootstrap import (
+            should_auto_bootstrap,
+            spawn_bootstrap_async,
+        )
+
+        if should_auto_bootstrap(db, config):
+            spawn_bootstrap_async(config)
+    except Exception:  # noqa: BLE001 — 预提案检查失败不阻断判定收尾
+        logger.debug("post-analysis 智能建族触发检查失败", exc_info=True)
     # 市场前缀引导：新用户上传即发现命名约定（只建议不配置）
     try:
         from app.services.market_detect import suggest_detected_prefixes

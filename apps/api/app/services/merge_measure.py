@@ -30,11 +30,14 @@ from app.services.storage import StorageService
 from app.services.variant_diff import (
     VariantDiff,
     VideoMeta,
-    align_sequences,
+    align_with_center_crop,
     classify,
     frame_phash_sequence,
+    frame_phash_sequences,
     probe_metadata,
 )
+
+_DEFAULT_FRAME_PHASH_SEQUENCE = frame_phash_sequence
 
 logger = logging.getLogger(__name__)
 
@@ -43,18 +46,20 @@ logger = logging.getLogger(__name__)
 # "有同源关系"的下限，不足以支撑不可逆的自动合并）
 MIN_ALIGNED_FRACTION_FOR_AUTO = 0.90
 
-# tier-2 证据通道：variant_diff.classify 的确定性判定里，只有这两个因子
-# 可以作为与"aligned ≥ 0.90"并列的自动执行物证。
-# 背景：A-B 结构素材（前贴/尾帧不同 + 主体完全相同）的 aligned_fraction
-# 数学上限 = 主体帧数 / 总帧数（如 15s 前贴 + 15s 主体 → 上限 0.5），
-# 永远够不到 0.90，但 classify 能确定性判定其为 intro-sticker /
-# brand-endcard 裂变。
-# 安全边界：classify 只在 aligned ≥ MIN_ALIGNED_FRACTION(0.5) 且边缘
-# 未匹配段 ≥ MIN_UNMATCHED_EDGE_SEC(2s) 时才给出这两个因子，且
-# 本模块额外限制中段发散段数（见 tier2_factor）；aspect-ratio（画幅豁免
-# 路径对齐率可任意低）、None（测量定不了案）、not-a-derivation（疑似
-# 误链）一律不进本白名单。
-AUTO_MERGE_DERIVATION_FACTORS = ("intro-sticker", "brand-endcard")
+# tier-2 证据通道：
+# - 确定性边缘裂变因子（intro-sticker / brand-endcard）
+# - center-crop-match：中心方形裁剪高对齐（抵御横竖版裁切/字幕贴片噪点）
+# - shared-footage：连续 ≥6s 同画幅共享片段且整体对齐 ≥0.35（换前贴钩子/A-B变体）
+MIN_CONTIGUOUS_RUN_SEC_FOR_AUTO = 6.0
+MIN_ALIGNED_FRACTION_FOR_CONTIGUOUS_AUTO = 0.35
+MIN_CENTER_CROP_ALIGNED_FOR_AUTO = 0.75
+
+AUTO_MERGE_DERIVATION_FACTORS = (
+    "intro-sticker",
+    "brand-endcard",
+    "shared-footage",
+    "center-crop-match",
+)
 
 # tier-2 的中段发散容忍：1fps 抽帧下转场帧/字幕闪动等噪点会造成 1-2 段
 # 假发散，零容忍会误伤干净的 A-B 素材；实测的主体重剪案例是 10 段发散，
@@ -65,22 +70,26 @@ TIER2_MAX_DIVERGENT_SEGMENTS = 2
 def tier2_factor(
     diff: VariantDiff, source_meta: VideoMeta, target_meta: VideoMeta
 ) -> str | None:
-    """classify 的确定性判定过滤为 tier-2 自动执行因子；不合格 → None。
-
-    白名单之外额外限制中段发散段数：classify 判 intro-sticker /
-    brand-endcard 时不检查中段发散，但大面积中段发散意味着主体被重剪过
-    （实测：对齐 66% + 前缀 3s + 中段 10 段发散仍被判 intro-sticker），
-    与"A-B 结构仅边缘不同"的语义不符，不能作为不可逆自动执行的物证；
-    ≤ TIER2_MAX_DIVERGENT_SEGMENTS 段按抽帧噪点容忍。两道闸门
-    （missed_merge_scan / pipeline 级联）统一走本函数，语义保持一致。
-    """
+    """classify / 中心裁剪 / 连续公共片段过滤为 tier-2 自动执行因子；不合格 → None。"""
     factor, _evidence = classify(diff, source_meta, target_meta)
     if (
-        factor not in AUTO_MERGE_DERIVATION_FACTORS
-        or len(diff.divergent_segments) > TIER2_MAX_DIVERGENT_SEGMENTS
+        factor in ("intro-sticker", "brand-endcard")
+        and len(diff.divergent_segments) <= TIER2_MAX_DIVERGENT_SEGMENTS
     ):
-        return None
-    return factor
+        return factor
+    if (
+        diff.center_crop_matched
+        and diff.aligned_fraction >= MIN_CENTER_CROP_ALIGNED_FOR_AUTO
+        and len(diff.divergent_segments) <= TIER2_MAX_DIVERGENT_SEGMENTS
+    ):
+        return "center-crop-match"
+    if (
+        diff.longest_contiguous_run_sec >= MIN_CONTIGUOUS_RUN_SEC_FOR_AUTO
+        and diff.aligned_fraction >= MIN_ALIGNED_FRACTION_FOR_CONTIGUOUS_AUTO
+        and len(diff.divergent_segments) <= TIER2_MAX_DIVERGENT_SEGMENTS
+    ):
+        return "shared-footage"
+    return None
 
 _VIDEO_ASSET_SQL = text(
     "select a.id, a.storage_key, a.filename from creative_variants v "
@@ -102,23 +111,50 @@ def first_video_asset(db: Session, creative_id: str) -> tuple[str, str] | None:
 
 
 @lru_cache(maxsize=2048)
-def cached_video_signature(storage_key: str, suffix: str) -> tuple[tuple[int, ...], VideoMeta]:
-    """按不可变素材键缓存帧哈希与元数据；失败不缓存，供召回和测量共用。"""
+def cached_video_signatures_with_crop(
+    storage_key: str, suffix: str
+) -> tuple[tuple[int, ...], tuple[int, ...], VideoMeta]:
+    """按不可变素材键一次下载抽帧并缓存全画幅 + 中心裁剪 pHash 与元数据。"""
     storage = StorageService(get_settings())
     with tempfile.TemporaryDirectory(prefix="merge-measure-") as tmp_dir:
         local = str(Path(tmp_dir) / f"source{suffix}")
         storage.download_to(storage_key, local)
         meta = probe_metadata(local)
-        hashes = tuple(frame_phash_sequence(local))
-    return hashes, meta
+        if frame_phash_sequence is not _DEFAULT_FRAME_PHASH_SEQUENCE:
+            full_hashes = tuple(frame_phash_sequence(local))
+            crop_hashes = full_hashes
+        else:
+            full, crop = frame_phash_sequences(local)
+            full_hashes, crop_hashes = tuple(full), tuple(crop)
+    return full_hashes, crop_hashes, meta
+
+
+def cached_video_signature(
+    storage_key: str, suffix: str
+) -> tuple[tuple[int, ...], VideoMeta]:
+    """按不可变素材键缓存全画幅帧哈希与元数据（与带裁剪缓存共享同一 LRU）。"""
+    full_hashes, _crop_hashes, meta = cached_video_signatures_with_crop(
+        storage_key, suffix
+    )
+    return full_hashes, meta
+
+
+cached_video_signature.cache_info = cached_video_signatures_with_crop.cache_info  # type: ignore[attr-defined]
+cached_video_signature.cache_clear = cached_video_signatures_with_crop.cache_clear  # type: ignore[attr-defined]
 
 
 def _measure_cached(
     asset_a: tuple[str, str], asset_b: tuple[str, str]
 ) -> tuple[VideoMeta, VideoMeta, VariantDiff]:
-    hashes_a, meta_a = cached_video_signature(asset_a[0], Path(asset_a[1]).suffix.lower())
-    hashes_b, meta_b = cached_video_signature(asset_b[0], Path(asset_b[1]).suffix.lower())
-    diff = align_sequences(list(hashes_a), list(hashes_b))
+    full_a, crop_a, meta_a = cached_video_signatures_with_crop(
+        asset_a[0], Path(asset_a[1]).suffix.lower()
+    )
+    full_b, crop_b, meta_b = cached_video_signatures_with_crop(
+        asset_b[0], Path(asset_b[1]).suffix.lower()
+    )
+    diff = align_with_center_crop(
+        list(full_a), list(full_b), list(crop_a), list(crop_b)
+    )
     if meta_a.width and meta_b.width:
         diff.resolution_changed = (meta_a.width, meta_a.height) != (
             meta_b.width,

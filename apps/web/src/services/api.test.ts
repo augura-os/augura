@@ -8,7 +8,14 @@ vi.mock("../services/client", () => ({
 }));
 
 import { setLang } from "../lib/i18n";
-import { createLabDiagnosis, fetchObservations, getLabAnalysis } from "./api";
+import {
+  createLabDiagnosis,
+  fetchAutoMerges,
+  fetchObservations,
+  getLabAnalysis,
+  mergeCreativesBulk,
+  undoAutoMerge,
+} from "./api";
 
 function okEnvelope(data: Partial<LabDiagnosis> = {}) {
   return {
@@ -105,5 +112,55 @@ describe("fetchObservations", () => {
     expect(mocks.get).toHaveBeenCalledWith("/review/observations", {
       params: { status: "observing", limit: 50, offset: 100 },
     });
+  });
+});
+
+describe("auto-merge audit API", () => {
+  beforeEach(() => {
+    mocks.get.mockReset();
+    mocks.post.mockReset();
+  });
+
+  it("fetches recent auto-merge records with query params", async () => {
+    const payload = {
+      items: [],
+      total_active: 0,
+      total_variants_merged: 0,
+      target_creative_count: 0,
+    };
+    mocks.get.mockResolvedValue({ data: { success: true, message: "", data: payload } });
+    await expect(fetchAutoMerges(72, true)).resolves.toEqual(payload);
+    expect(mocks.get).toHaveBeenCalledWith("/graph/auto-merges", {
+      params: { hours: 72, include_undone: true },
+    });
+  });
+
+  it("posts undo request with reason", async () => {
+    const payload = {
+      record: { id: "rec-1" },
+      restored_creative_id: "c-restored",
+      restored_creative_name: "orig-name",
+    };
+    mocks.post.mockResolvedValue({ data: { success: true, message: "", data: payload } });
+    await expect(undoAutoMerge("rec-1", "different loop")).resolves.toEqual(payload);
+    expect(mocks.post).toHaveBeenCalledWith("/graph/auto-merges/rec-1/undo", {
+      reason: "different loop",
+    });
+  });
+
+  it("posts bulk merge with idempotency header", async () => {
+    const payload = { results: [], summary: { success: 0, skipped: 0, failed: 0 } };
+    mocks.post.mockResolvedValue({ data: { success: true, message: "", data: payload } });
+    await expect(
+      mergeCreativesBulk(
+        [{ source_creative_id: "c-2", target_creative_id: "c-1" }],
+        "idem-1",
+      ),
+    ).resolves.toEqual(payload);
+    expect(mocks.post).toHaveBeenCalledWith(
+      "/graph/merge/bulk",
+      { pairs: [{ source_creative_id: "c-2", target_creative_id: "c-1" }] },
+      { headers: { "Idempotency-Key": "idem-1" }, timeout: 300000 },
+    );
   });
 });

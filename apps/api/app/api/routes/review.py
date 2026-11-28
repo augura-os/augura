@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from datetime import datetime, timezone
 from typing import Annotated
 
@@ -9,6 +10,7 @@ from fastapi import APIRouter, Query
 from sqlalchemy import select
 
 from app.api.deps import DbDep
+from app.config import get_settings
 from app.models import Performance
 from app.schemas.common import Envelope, ok
 from app.schemas.review import (
@@ -18,9 +20,13 @@ from app.schemas.review import (
     ObservationPage,
     ReviewQueue,
 )
+from app.services import family_bootstrap
 from app.services import intervention as intervention_service
 from app.services import judge_calibration as judge_calibration_service
 from app.services import review as review_service
+from app.services.settings import resolve_ai_config
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter()
 
@@ -70,6 +76,7 @@ def review_queue(
     merge_candidates, merge_candidates_total = review_service.merge_candidates_page(
         db, limit=merge_limit
     )
+    ai_split_merges = review_service.ai_split_merge_items(db)
     density_weeks = [
         InterventionWeek(
             week_start=week.week_start,
@@ -91,6 +98,14 @@ def review_queue(
         )
     ) or 0
     settings = SettingsRepository(db)
+    family_hint = review_service.family_bootstrap_hint(db)
+    if family_hint.suggest:
+        try:
+            ai_config = resolve_ai_config(db, get_settings())
+            if family_bootstrap.should_auto_bootstrap(db, ai_config):
+                family_bootstrap.spawn_bootstrap_async(ai_config)
+        except Exception:  # noqa: BLE001 — 自动触发只做后台增强，绝不阻断收件箱查询
+            logger.debug("review queue 智能建族自动触发检查失败", exc_info=True)
     return ok(
         ReviewQueue(
             generated_at=datetime.now(timezone.utc),
@@ -98,6 +113,7 @@ def review_queue(
             dna_unassigned=review_service.dna_unassigned_items(db),
             merge_candidates=merge_candidates,
             merge_candidates_total=merge_candidates_total,
+            ai_split_merges=ai_split_merges,
             observation_pairs=review_service.observation_pair_items(
                 db, max_date=max_date, all_performances=all_performances
             ),
@@ -116,7 +132,7 @@ def review_queue(
             auto_brakes=review_service.auto_brake_items(db),
             rule_keywords=review_service.rule_keyword_items(db),
             distribution_hints=review_service.distribution_hint_items(db),
-            family_bootstrap_hint=review_service.family_bootstrap_hint(db),
+            family_bootstrap_hint=family_hint,
             judge_stats=judge_calibration_service.judge_stats(db),
             intervention_density=InterventionDensity(
                 weeks=density_weeks,

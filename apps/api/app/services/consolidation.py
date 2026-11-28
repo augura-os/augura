@@ -191,6 +191,18 @@ def maybe_consolidate(
                 )
         except Exception:  # noqa: BLE001 — 回填失败不拖垮巩固
             logger.debug("向量随行回填失败", exc_info=True)
+
+        # 智能建族后台自动预提案：未归族散点攒够一批且无待审提案时在后台生成卡片
+        try:
+            from app.services.family_bootstrap import maybe_auto_bootstrap
+
+            with db.begin_nested():
+                proposed = maybe_auto_bootstrap(db, config, commit=False)
+            db.commit()
+            if proposed:
+                logger.info("周期巩固自动生成 %d 个智能建族提案", proposed)
+        except Exception:  # noqa: BLE001 — 建族提案失败不拖垮巩固
+            logger.debug("巩固期智能建族自动预提案失败", exc_info=True)
         return True
     except SQLAlchemyError:  # noqa: BLE001 — 巩固失败不拖垮分析管线
         db.rollback()  # 事务已中止：回滚恢复会话；已提交的阶段不受影响

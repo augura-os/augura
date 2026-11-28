@@ -26,11 +26,15 @@ from app.repositories.tags import COMPETITOR_REFERENCE_TAG, TagRepository
 from app.schemas.batch import BatchResult
 from app.schemas.common import Envelope, ok
 from app.schemas.graph import (
+    AutoMergeListOut,
+    AutoMergeUndoOut,
+    AutoMergeUndoRequest,
     GraphEdgeOut,
     GraphEdgeType,
     GraphNodeOut,
     GraphNodeType,
     GraphOut,
+    MergeBulkRequest,
     MergeRequest,
     SimilarBulkRequest,
     SimilarCloseRequest,
@@ -198,6 +202,40 @@ def merge_creatives(
     elif hits:
         message = "已合并（警告：" + "；".join(hit.message for hit in hits) + "）"
     return ok(_current_graph(db, settings), message=message)
+
+
+@router.post("/graph/merge/bulk", response_model=Envelope[BatchResult])
+def bulk_merge_creatives(
+    payload: MergeBulkRequest,
+    db: DbDep,
+    settings: SettingsDep,
+    idempotency_key: IdempotencyHeader = None,
+) -> Envelope[BatchResult]:
+    """批量合并创意：Idempotency-Key 必需，逐对 savepoint 隔离，末尾统一重建镜像。"""
+    key = idempotency.require_key(idempotency_key)
+    replay = _replay(db, key=key, endpoint="merge-bulk")
+    if replay is not None:
+        return replay
+    result = merge_ops.run_bulk_merge(
+        db,
+        settings,
+        [(p.source_creative_id, p.target_creative_id) for p in payload.pairs],
+    )
+    summary = result.summary
+    message = (
+        f"批量完成：成功 {summary.success} / "
+        f"跳过 {summary.skipped} / 失败 {summary.failed}"
+    )
+    idempotency.store_response(
+        db,
+        key=key,
+        endpoint="merge-bulk",
+        response={"data": result.model_dump(), "message": message},
+    )
+    db.commit()
+    if summary.success > 0:
+        rebuild_mirror(db)
+    return ok(result, message=message)
 
 
 @router.post("/graph/similar", response_model=Envelope[GraphOut])
@@ -403,3 +441,47 @@ def split_variants(
     rebuild_mirror(db)
 
     return ok(_current_graph(db, settings), message="已拆分")
+
+
+@router.get("/graph/auto-merges", response_model=Envelope[AutoMergeListOut])
+def get_auto_merges(
+    db: DbDep,
+    hours: int = 72,
+    limit: int = 50,
+    include_undone: bool = False,
+) -> Envelope[AutoMergeListOut]:
+    """查询近期 AI 自动合并/入库直通记录（供图谱顶部动态条与 Undo 抽屉使用）。"""
+    safe_hours = max(0, min(hours, 24 * 90))
+    safe_limit = max(1, min(limit, 200))
+    return ok(
+        merge_ops.list_auto_merges(
+            db,
+            hours=safe_hours,
+            limit=safe_limit,
+            include_undone=include_undone,
+        )
+    )
+
+
+@router.post(
+    "/graph/auto-merges/{record_id}/undo",
+    response_model=Envelope[AutoMergeUndoOut],
+)
+def undo_auto_merge(
+    record_id: str,
+    payload: AutoMergeUndoRequest,
+    db: DbDep,
+    settings: SettingsDep,
+) -> Envelope[AutoMergeUndoOut]:
+    """一键拆分撤销一次自动合并/入库直通，并自动写入 SplitRuling 防止再次误并。"""
+    restored, record_out = merge_ops.undo_auto_merge(
+        db, settings, record_id, reason=payload.reason
+    )
+    return ok(
+        AutoMergeUndoOut(
+            record=record_out,
+            restored_creative_id=restored.id,
+            restored_creative_name=restored.name,
+        ),
+        message=f"已撤销并还原为 {restored.name}",
+    )

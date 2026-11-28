@@ -232,93 +232,27 @@ def _observation_pair_refs() -> set[frozenset[str]]:
         return set()
 
 
-def _build_merge_candidates(
-    db: Session, borderline_cap: int | None
-) -> list[ReviewItem]:
-    """三通道合并候选（H1 多市场同名 + H2 边界带 + H3 扫描器召回）。
+def _is_confirmed_split(suggestion: JudgeSuggestion | None) -> bool:
+    """判断 merge_pair 建议是否已由 AI 确认判异（split）：可安全折叠出主队列。"""
+    if suggestion is None or suggestion.verdict != "split":
+        return False
+    params = suggestion.reason_params if isinstance(suggestion.reason_params, dict) else None
+    recheck = params.get("recheck") if isinstance(params, dict) else None
+    if isinstance(recheck, dict) and recheck.get("split_confirmed") is True:
+        return True
+    return suggestion.votes >= 2
 
-    borderline_cap：H2 边界带截断条数（None = 带内全部，供总数口径用）。
-    """
-    items: list[ReviewItem] = []
 
-    # 已登记为观察对（维持拆分）的组合不再出现在候选里——否则用户点完
-    # "维持拆分"刷新后又看到同一对，等于没处理（收件箱必须只进不出）。
-    observed = _observation_pair_refs()
-    # 已结案（split_rulings）的组合永久排除——结案只删 SIMILAR_TO 边，
-    # 不留裁决的话同一对会跑步机式回流候选（v0.11 教训）。
-    ruled: set[frozenset[str]] = set()
-    for row in db.scalars(select(SplitRuling)).all():
-        ruled.add(frozenset((row.name_a, row.name_b)))
-        if row.creative_id_a and row.creative_id_b:
-            ruled.add(frozenset((row.creative_id_a, row.creative_id_b)))
-    prefixes = markets.resolve_market_prefixes(db)
-    generic_tokens = markets.resolve_generic_tokens(db)
-    # 合并卡片素材预览：每个 creative 取最早变体的素材 id（缩略图/播放用）
-    first_preview_asset: dict[str, str] = {}
-    for variant in db.scalars(
-        select(CreativeVariant).order_by(CreativeVariant.created_at)
-    ).all():
-        first_preview_asset.setdefault(variant.creative_id, variant.asset_id)
-
-    # Heuristic 1: same filename modulo market prefix in different creatives.
-    stmt = (
-        select(CreativeAsset, CreativeVariant, Creative)
-        .join(CreativeVariant, CreativeVariant.asset_id == CreativeAsset.id)
-        .join(Creative, Creative.id == CreativeVariant.creative_id)
-        .where(CreativeAsset.file_type != "excel")
-        .where(Creative.lifecycle_state != "archived")
-    )
-    groups: dict[str, list[tuple[CreativeAsset, Creative]]] = {}
-    for asset, _variant, creative in db.execute(stmt).all():
-        groups.setdefault(_market_key(asset.filename, prefixes), []).append(
-            (asset, creative)
-        )
-    for _key, members in sorted(groups.items()):
-        creative_ids = {creative.id for _asset, creative in members}
-        if len(creative_ids) < 2:
-            continue
-        first_asset, first_creative = members[0]
-        others = sorted(
-            {
-                (creative.id, creative.name)
-                for _asset, creative in members
-                if creative.id != first_creative.id
-            }
-        )
-        other_id, other_name = others[0]
-        if frozenset({first_creative.id, other_id}) in observed:
-            continue
-        if frozenset((first_creative.name, other_name)) in ruled:
-            continue
-        items.append(
-            ReviewItem(
-                kind="merge_candidate",
-                title=f"{first_creative.name} ↔ {other_name}",
-                # legacy fallback：旧客户端直接渲染 reason
-                reason="多市场文件名相同但分属不同 Creative（语言对未合并）",
-                reason_code="multi_market_same_name",
-                creative_id=first_creative.id,
-                creative_name=first_creative.name,
-                related_creative_id=other_id,
-                related_creative_name=other_name,
-                preview_asset_id=first_preview_asset.get(first_creative.id),
-                related_preview_asset_id=first_preview_asset.get(other_id),
-            )
-        )
-
-    # Heuristic 2: borderline name/text similarity just under the cluster bar.
-    # Pairs with a prior split ruling (case-rulings.json) are already decided —
-    # they must not resurface as candidates (the merge guard blocks them anyway).
+def _borderline_scored_pairs(
+    db: Session,
+    creatives: list[Creative],
+    observed: set[frozenset[str]],
+    ruled: set[frozenset[str]],
+    generic_tokens: set[str],
+) -> list[tuple[float, Creative, Creative]]:
+    """计算边界带（BORDERLINE_LOW <= score < BORDERLINE_HIGH）未结案候选对。"""
     from app.services.merge_guard import find_prior_ruling
 
-    # archived creative 不进合并候选（已人工归档，不再折腾）
-    creatives = list(
-        db.scalars(
-            select(Creative)
-            .where(Creative.lifecycle_state != "archived")
-            .order_by(Creative.name)
-        ).all()
-    )
     scored: list[tuple[float, Creative, Creative]] = []
     for index, left in enumerate(creatives):
         for right in creatives[index + 1 :]:
@@ -343,15 +277,114 @@ def _build_merge_candidates(
             if BORDERLINE_LOW <= score < BORDERLINE_HIGH:
                 scored.append((score, left, right))
     scored.sort(key=lambda item: item[0], reverse=True)
+    return scored
+
+
+def _build_merge_candidates(
+    db: Session,
+    borderline_cap: int | None,
+    *,
+    only_ai_split: bool = False,
+) -> list[ReviewItem]:
+    """三通道合并候选（H1 多市场同名 + H2 边界带 + H3 扫描器召回）。
+
+    borderline_cap：H2 边界带截断条数（None = 带内全部，供总数口径用）。
+    only_ai_split=False（默认）自动折叠 AI 已确认判异（split）的边界带候选；
+    only_ai_split=True 仅返回被折叠出的 AI 判异对供审计抽屉展示/人工推翻。
+    """
+    items: list[ReviewItem] = []
+
+    # 已登记为观察对（维持拆分）的组合不再出现在候选里——否则用户点完
+    # "维持拆分"刷新后又看到同一对，等于没处理（收件箱必须只进不出）。
+    observed = _observation_pair_refs()
+    # 已结案（split_rulings）的组合永久排除——结案只删 SIMILAR_TO 边，
+    # 不留裁决的话同一对会跑步机式回流候选（v0.11 教训）。
+    ruled: set[frozenset[str]] = set()
+    for row in db.scalars(select(SplitRuling)).all():
+        ruled.add(frozenset((row.name_a, row.name_b)))
+        if row.creative_id_a and row.creative_id_b:
+            ruled.add(frozenset((row.creative_id_a, row.creative_id_b)))
+    prefixes = markets.resolve_market_prefixes(db)
+    generic_tokens = markets.resolve_generic_tokens(db)
+    # 合并卡片素材预览：每个 creative 取最早变体的素材 id（缩略图/播放用）
+    first_preview_asset: dict[str, str] = {}
+    for variant in db.scalars(
+        select(CreativeVariant).order_by(CreativeVariant.created_at)
+    ).all():
+        first_preview_asset.setdefault(variant.creative_id, variant.asset_id)
+
+    if not only_ai_split:
+        # Heuristic 1: same filename modulo market prefix in different creatives.
+        stmt = (
+            select(CreativeAsset, CreativeVariant, Creative)
+            .join(CreativeVariant, CreativeVariant.asset_id == CreativeAsset.id)
+            .join(Creative, Creative.id == CreativeVariant.creative_id)
+            .where(CreativeAsset.file_type != "excel")
+            .where(Creative.lifecycle_state != "archived")
+        )
+        groups: dict[str, list[tuple[CreativeAsset, Creative]]] = {}
+        for asset, _variant, creative in db.execute(stmt).all():
+            groups.setdefault(_market_key(asset.filename, prefixes), []).append(
+                (asset, creative)
+            )
+        for _key, members in sorted(groups.items()):
+            creative_ids = {creative.id for _asset, creative in members}
+            if len(creative_ids) < 2:
+                continue
+            first_asset, first_creative = members[0]
+            others = sorted(
+                {
+                    (creative.id, creative.name)
+                    for _asset, creative in members
+                    if creative.id != first_creative.id
+                }
+            )
+            other_id, other_name = others[0]
+            if frozenset({first_creative.id, other_id}) in observed:
+                continue
+            if frozenset((first_creative.name, other_name)) in ruled:
+                continue
+            items.append(
+                ReviewItem(
+                    kind="merge_candidate",
+                    title=f"{first_creative.name} ↔ {other_name}",
+                    # legacy fallback：旧客户端直接渲染 reason
+                    reason="多市场文件名相同但分属不同 Creative（语言对未合并）",
+                    reason_code="multi_market_same_name",
+                    creative_id=first_creative.id,
+                    creative_name=first_creative.name,
+                    related_creative_id=other_id,
+                    related_creative_name=other_name,
+                    preview_asset_id=first_preview_asset.get(first_creative.id),
+                    related_preview_asset_id=first_preview_asset.get(other_id),
+                )
+            )
+
+    # Heuristic 2: borderline name/text similarity just under the cluster bar.
+    # archived creative 不进合并候选（已人工归档，不再折腾）
+    creatives = list(
+        db.scalars(
+            select(Creative)
+            .where(Creative.lifecycle_state != "archived")
+            .order_by(Creative.name)
+        ).all()
+    )
+    scored = _borderline_scored_pairs(db, creatives, observed, ruled, generic_tokens)
     suggestions = {
         (row.left_id, row.right_id): row
         for row in db.scalars(
             select(JudgeSuggestion).where(JudgeSuggestion.kind == "merge_pair")
         ).all()
     }
-    for score, left, right in scored[:borderline_cap]:
+    borderline_items: list[ReviewItem] = []
+    for score, left, right in scored:
         suggestion = suggestions.get((left.id, right.id)) or suggestions.get((right.id, left.id))
-        items.append(
+        is_split = _is_confirmed_split(suggestion)
+        if only_ai_split and not is_split:
+            continue
+        if not only_ai_split and is_split:
+            continue
+        borderline_items.append(
             ReviewItem(
                 kind="merge_candidate",
                 title=f"{left.name} ↔ {right.name}",
@@ -370,6 +403,11 @@ def _build_merge_candidates(
                 suggestion_reason=suggestion.reason if suggestion else None,
             )
         )
+        if borderline_cap is not None and len(borderline_items) >= borderline_cap:
+            break
+    items.extend(borderline_items)
+    if only_ai_split:
+        return items
 
     # 漏网扫描器召回的对（视觉/分析通道，文本分可能低于带下限而从不在
     # 候选里）——有 merge 建议但不在上面候选里的必须并入，否则建议躺在
@@ -405,6 +443,11 @@ def _build_merge_candidates(
             )
         )
     return items
+
+
+def ai_split_merge_items(db: Session) -> list[ReviewItem]:
+    """已由 AI 确认判异（split）而自动折叠出主队列的边界带候选（可审计与推翻）。"""
+    return _build_merge_candidates(db, borderline_cap=None, only_ai_split=True)
 
 
 def merge_candidate_items(db: Session) -> list[ReviewItem]:
@@ -1007,6 +1050,14 @@ def family_bootstrap_items(db: Session) -> list[ReviewItem]:
         c.id: c
         for c in db.scalars(select(Creative).where(Creative.dna_id.is_(None))).all()
     }
+    first_preview_asset: dict[str, str] = {}
+    if creatives:
+        for variant in db.scalars(
+            select(CreativeVariant)
+            .where(CreativeVariant.creative_id.in_(creatives))
+            .order_by(CreativeVariant.created_at)
+        ).all():
+            first_preview_asset.setdefault(variant.creative_id, variant.asset_id)
     items: list[ReviewItem] = []
     for row in rows:
         try:
@@ -1017,7 +1068,11 @@ def family_bootstrap_items(db: Session) -> list[ReviewItem]:
         if not isinstance(member_ids, list):
             continue
         members = [
-            FamilyMember(id=mid, name=creatives[mid].name)
+            FamilyMember(
+                id=mid,
+                name=creatives[mid].name,
+                preview_asset_id=first_preview_asset.get(mid),
+            )
             for mid in member_ids
             if isinstance(mid, str) and mid in creatives
         ]

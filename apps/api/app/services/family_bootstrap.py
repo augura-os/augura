@@ -236,12 +236,17 @@ def _existing_desc(
 
 
 def _parse_response(
-    raw: dict[str, Any] | None, batch_ids: set[str]
+    raw: dict[str, Any] | None,
+    batch_ids: set[str],
+    *,
+    require_new_families: bool = True,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]] | None:
     """校验 LLM 输出结构；member_ids 只保留本批 id 且批内去重。"""
     if raw is None:
         return None
     new_families = raw.get("new_families")
+    if not require_new_families and new_families is None:
+        new_families = []
     assignments = raw.get("assign_to_existing")
     if not isinstance(new_families, list) or not isinstance(assignments, list):
         return None
@@ -352,7 +357,11 @@ def _apply_merges(
             continue
         target = by_name.get(merge["family"])
         if target is not None:
-            target["member_ids"].extend(merge["member_ids"])
+            existing_ids = set(target["member_ids"])
+            for member_id in merge["member_ids"]:
+                if member_id not in existing_ids:
+                    target["member_ids"].append(member_id)
+                    existing_ids.add(member_id)
 
 
 def _rescue_scatter(
@@ -373,6 +382,7 @@ def _rescue_scatter(
     parsed = _parse_response(
         complete_json(config, system=SYSTEM_PROMPT, user=user, max_tokens=1200),
         {p["id"] for p in scatter},
+        require_new_families=False,
     )
     if parsed is None:
         logger.debug("family bootstrap 散点回收解析失败，跳过")
@@ -561,8 +571,8 @@ def suggest_families(db: Session, config: AIConfig) -> int:
         new_families, merges = _propose_batch(
             config, _existing_desc(confirmed, proposals), batch
         )
-        _apply_merges(merges, proposals, attaches, confirmed_by_code)
         proposals.extend(new_families)
+        _apply_merges(merges, proposals, attaches, confirmed_by_code)
 
     # 散点回收（lite）：落散素材再问一次
     referenced = {

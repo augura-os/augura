@@ -202,6 +202,7 @@ class TestAutoMergeRecordAndUndo:
         restored = db_session.get(Creative, restored_id)
         assert restored is not None
         assert restored.dna_id == dna.id
+        assert db_session.get(Creative, target.id).dna_id is None
         assert db_session.get(CreativeVariant, src_variant.id).creative_id == restored_id
         assert db_session.get(CreativeVariant, tgt_variant.id).creative_id == target.id
 
@@ -264,6 +265,49 @@ class TestAutoMergeRecordAndUndo:
                 select(CreativeVariant).where(CreativeVariant.creative_id == c3.id)
             ).all()
         ) == 2
+
+    def test_only_the_merge_that_inherited_dna_can_revert_it(
+        self, db_session: Session
+    ) -> None:
+        dna = CreativeDNA(id=str(uuid.uuid4()), code="D21", name="共享机制")
+        db_session.add(dna)
+        db_session.flush()
+        source_a, _ = _creative_with_variant(
+            db_session, "inherited-source", "KS_EN-inherited.mp4", dna_id=dna.id
+        )
+        target, _ = _creative_with_variant(
+            db_session, "inheritance-target", "KS_KR-target.mp4"
+        )
+        source_b, _ = _creative_with_variant(
+            db_session, "already-matched-source", "KS_JP-matched.mp4", dna_id=dna.id
+        )
+
+        merge_ops.merge_creatives(
+            db_session, Settings(), source_a.id, target.id, auto=True, commit=False
+        )
+        first = db_session.scalars(
+            select(AutoMergeRecord).where(
+                AutoMergeRecord.source_creative_name == "inherited-source"
+            )
+        ).one()
+        merge_ops.merge_creatives(
+            db_session, Settings(), source_b.id, target.id, auto=True, commit=False
+        )
+        second = db_session.scalars(
+            select(AutoMergeRecord).where(
+                AutoMergeRecord.source_creative_name == "already-matched-source"
+            )
+        ).one()
+        assert first.dna_inherited is True
+        assert first.target_dna_id_before is None
+        assert second.dna_inherited is False
+        assert second.target_dna_id_before == dna.id
+
+        merge_ops.undo_auto_merge(db_session, Settings(), second.id, commit=False)
+        assert db_session.get(Creative, target.id).dna_id == dna.id
+
+        merge_ops.undo_auto_merge(db_session, Settings(), first.id, commit=False)
+        assert db_session.get(Creative, target.id).dna_id is None
 
     def test_undo_cluster_attach_counts_cluster_override(
         self, db_session: Session

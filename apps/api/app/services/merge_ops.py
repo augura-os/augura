@@ -582,7 +582,7 @@ def undo_auto_merge(
         EditLogRepository(db).record(
             entity_type="creative",
             entity_id=current_target.id,
-            action="revert_inherit_dna",
+            action="revert_dna",
             field="dna_id_inherit",
             old_value=(
                 f"{reverted_target_dna.code} {reverted_target_dna.name}"

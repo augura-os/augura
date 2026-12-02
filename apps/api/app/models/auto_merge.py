@@ -2,14 +2,14 @@
 
 记录每次 AI 自动执行的合并（merge_ops auto=True）或入库自动归入
 （pipeline._cluster auto attach），保存被搬移的 variant_ids 与原 Creative
-元信息（名称/DNA），支持一键精准拆分撤销并自动沉淀 SplitRuling。
+元信息（名称/DNA），支持将相关变体移回原 Creative 或拆出独立 Creative，并沉淀 SplitRuling。
 """
 
 from __future__ import annotations
 
 from datetime import datetime
 
-from sqlalchemy import DateTime, ForeignKey, String, Text
+from sqlalchemy import Boolean, DateTime, ForeignKey, String, Text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -32,6 +32,9 @@ class AutoMergeRecord(TimestampMixin, Base):
     source_dna_id: Mapped[str | None] = mapped_column(
         String(36), ForeignKey("creative_dnas.id", ondelete="SET NULL"), nullable=True
     )
+    # 新记录显式保存 target 原 DNA 及本次是否发生继承；旧记录为 NULL，不做猜测性回滚。
+    target_dna_id_before: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    dna_inherited: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     # 本次自动动作搬入 target 的 variant ID 列表（精准撤回的唯一依据）
     moved_variant_ids: Mapped[list[str]] = mapped_column(
         JSONB, nullable=False, default=list, server_default="[]"

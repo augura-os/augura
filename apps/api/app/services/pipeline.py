@@ -506,12 +506,23 @@ def _cluster(
     db.flush()
     # 记录可逆自动归入快照（排除原地重分析同一 creative 的无变化情形）
     if attach is not None and previous_creative_id != creative.id:
+        previous_creative = (
+            creative_repo.get(previous_creative_id)
+            if previous_creative_id is not None
+            else None
+        )
         merge_ops.record_auto_cluster(
             db,
             target=creative,
             variant_id=variant.id,
-            source_name=creative_name.strip() or Path(asset.filename).stem,
+            source_name=(
+                previous_creative.name
+                if previous_creative is not None and previous_creative.name.strip()
+                else (creative_name.strip() or Path(asset.filename).stem)
+            ),
             evidence=evidence,
+            source_creative_id=previous_creative_id,
+            source_dna_id=previous_creative.dna_id if previous_creative is not None else None,
         )
     return creative, previous_creative_id
 

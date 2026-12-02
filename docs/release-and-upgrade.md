@@ -43,6 +43,8 @@ Docker 引擎已健康时，Windows 安装器跳过 WSL2 安装检查；非交�
 
 离线或隔离环境可显式设置 `AUGURA_USE_PRELOADED_IMAGES=1`，跳过在线 pull 并使用本机已有镜像。Compose 仍按清单中的固定 digest 启动；缺少对应镜像时启动会失败，因此该选项不会绕过镜像固定或资产哈希校验。
 
+首次拉取前，安装器会以带超时的 `/v2/` 小请求比较 `ghcr.io` 与 `AUGURA_IMAGE_MIRROR`（默认 `ghcr.nju.edu.cn`）。直连不可用，或直连超过 2 秒且至少比镜像站慢 50% 时，优先拉取镜像站中的固定 tag + digest API/Web 镜像；测速只决定访问路径，不放宽 digest 校验。可用 `AUGURA_FORCE_IMAGE_MIRROR=1` 强制镜像站，或 `AUGURA_DISABLE_IMAGE_MIRROR=1` 禁用该偏好。
+
 Windows Beta 启动器会在验证发行清单和固定 Compose 的 SHA256 后，额外写入 `.augura-storage-compat.yml`。上游 MinIO Community 已停止提供预构建社区发行物，旧发行版 Compose 中的 `minio/minio` 和 `minio/mc` Docker Hub 引用可能已无法拉取；启动器因此把这两个服务映射到固定 digest 的 PGSTY SILO 镜像。安装器直接调用运行中 Silo 容器内置的 mcli，通过临时 env-file 和标准输入创建素材桶、应用账号并授权，不再下载独立 Windows mcli。临时凭据文件和容器内客户端配置在结束后删除。原始发布资产不会被改写；仅对运行时端口映射所做的本地修改会同步记录到本地哈希文件。
 
 当前固定容器版本为 `RELEASE.2026-11-12T00-00-00Z`：SILO `sha256:c20d112390b9a9ce8c11b8af95ad35bcaa62f4759663c09c936cd8d2b511f329`。更换兼容版本必须复核发行来源、digest、应用的 S3/IAM 初始化流程，再更新启动器。

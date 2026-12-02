@@ -928,6 +928,45 @@ services:
     Info '已启用对象存储兼容层：使用固定版本的 Silo 内置 mcli，绕过已下架的 MinIO Docker Hub 镜像。'
 }
 
+function Measure-RegistryEndpoint([string]$RegistryHost) {
+    $result = [PSCustomObject]@{
+        Host = $RegistryHost
+        Reachable = $false
+        Seconds = [double]::PositiveInfinity
+    }
+    $code = Invoke-Native {
+        curl.exe -sS -o NUL --connect-timeout 3 --max-time 5 -w '%{http_code} %{time_total}' "https://$RegistryHost/v2/"
+    }
+    $text = @($script:LastNativeOutput | ForEach-Object { [string]$_ }) -join ' '
+    $match = [regex]::Match($text.Trim(), '^(\d{3})\s+([0-9.]+)$')
+    if ($code -eq 0 -and $match.Success) {
+        $status = [int]$match.Groups[1].Value
+        $result.Reachable = $status -in @(200, 401, 403)
+        $result.Seconds = [double]::Parse($match.Groups[2].Value, [Globalization.CultureInfo]::InvariantCulture)
+    }
+    return $result
+}
+
+function Select-GhcrMirrorPreference {
+    if ($env:AUGURA_FORCE_IMAGE_MIRROR -eq '1') { return $true }
+    if ($env:AUGURA_DISABLE_IMAGE_MIRROR -eq '1') { return $false }
+    Info '首次拉取前检测 GHCR 直连与镜像站响应，避免在不可用网络上重复等待...'
+    $direct = Measure-RegistryEndpoint -RegistryHost 'ghcr.io'
+    $mirror = Measure-RegistryEndpoint -RegistryHost $ImageMirror
+    if (-not $mirror.Reachable) { return $false }
+    if (-not $direct.Reachable) {
+        Info "GHCR 直连不可用，将优先使用镜像站 $ImageMirror。"
+        return $true
+    }
+    $directSlow = $direct.Seconds -gt 2.0 -and $direct.Seconds -gt ($mirror.Seconds * 1.5)
+    Info ("GHCR 测速：直连 {0:N2}s，镜像站 {1:N2}s。" -f $direct.Seconds, $mirror.Seconds)
+    if ($directSlow) {
+        Info "直连明显较慢，将优先使用镜像站 $ImageMirror。"
+        return $true
+    }
+    return $false
+}
+
 function Install-ImagesViaMirror {
     Info "尝试通过镜像站 $ImageMirror 拉取 ghcr 镜像..."
     if ($ImageMirror -notmatch '^[A-Za-z0-9.-]+(?::[0-9]{1,5})?$') {
@@ -1115,11 +1154,21 @@ Set-AuguraComposeEnvironment -ProjectRoot (Get-Location).Path
 Write-InstallSetupState -Step 'downloading_release'
 Info '正在拉取镜像（耗时取决于镜像体量与当前网络，可最小化窗口）...'
 $pulled = $false
-for ($i = 1; $i -le 3; $i++) {
-    if (Invoke-ComposePull) { $pulled = $true; break }
-    Warn "镜像拉取失败（第 $i/3 次，网络中断会自动续传），重试..."
+$preferImageMirror = Select-GhcrMirrorPreference
+if ($preferImageMirror) {
+    if (Install-ImagesViaMirror) {
+        $pulled = $true
+    } else {
+        Warn '镜像站未能完成拉取，将回退到直连重试。'
+    }
 }
-if (-not $pulled -and (Install-ImagesViaMirror)) { $pulled = $true }
+if (-not $pulled) {
+    for ($i = 1; $i -le 3; $i++) {
+        if (Invoke-ComposePull) { $pulled = $true; break }
+        Warn "镜像拉取失败（第 $i/3 次，网络中断会自动续传），重试..."
+    }
+}
+if (-not $pulled -and -not $preferImageMirror -and (Install-ImagesViaMirror)) { $pulled = $true }
 if (-not $pulled) {
     Warn '多次拉取失败。国内网络拉取 Docker Hub 镜像通常需要配置镜像加速器。'
     if ($env:AUGURA_SETUP_MODE -eq '1') {

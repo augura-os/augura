@@ -189,26 +189,43 @@ function Save-WslDiagnostics {
     Write-SetupState -Path $env:AUGURA_SETUP_STATE_PATH -State $state
 }
 
+function Resolve-WslExecutable {
+    $packagedWsl = Join-Path $env:ProgramFiles 'WSL\wsl.exe'
+    if ($packagedWsl -and (Test-Path -LiteralPath $packagedWsl -PathType Leaf)) {
+        return $packagedWsl
+    }
+    $command = Get-Command wsl.exe -ErrorAction SilentlyContinue
+    if ($command) { return $command.Source }
+    return ''
+}
+
 function Get-WslRuntimeInfo {
     $versionExitCode = -1
     $version = ''
     $versionText = ''
-    $command = Get-Command wsl.exe -ErrorAction SilentlyContinue
-    if ($command) {
-        $versionExitCode = Invoke-Native { wsl.exe --version 2>&1 }
-        $versionText = @($script:LastNativeOutput | ForEach-Object { [string]$_ }) -join "`n"
-        $match = [regex]::Match($versionText, '(?im)^\s*WSL\s+version\s*:\s*(\d+\.\d+(?:\.\d+){0,2})')
-        if (-not $match.Success) {
-            $match = [regex]::Match($versionText, '(?im)^\s*WSL\s+(\d+\.\d+(?:\.\d+){0,2})\s*$')
+    $wslExe = Resolve-WslExecutable
+    if ($wslExe) {
+        $prevWslUtf8 = $env:WSL_UTF8
+        try {
+            $env:WSL_UTF8 = '1'
+            $versionExitCode = Invoke-Native { & $wslExe --version 2>&1 }
+        } finally {
+            if ($null -eq $prevWslUtf8) {
+                Remove-Item Env:WSL_UTF8 -ErrorAction SilentlyContinue
+            } else {
+                $env:WSL_UTF8 = $prevWslUtf8
+            }
         }
-        if ($match.Success) { $version = $match.Groups[1].Value }
+        $versionText = @($script:LastNativeOutput | ForEach-Object { [string]$_ }) -join "`n"
+        $version = Get-WslVersionFromOutput -Text $versionText
     }
     $minimumVersionMet = $false
     if ($version) {
         try { $minimumVersionMet = ([version]$version -ge [version]'2.1.5') } catch {}
     }
     return [PSCustomObject]@{
-        CommandFound = [bool]$command
+        CommandFound = [bool]$wslExe
+        ExecutablePath = $wslExe
         VersionExitCode = $versionExitCode
         Version = $version
         MinimumVersionMet = $minimumVersionMet
@@ -235,16 +252,29 @@ function Test-WslHostReady {
 }
 
 function Install-WslMsiPackage {
-    # The official CLI works on supported Windows builds and handles the Store
-    # package path. When the Store is unavailable or the inbox CLI is too old,
-    # continue with Microsoft's signed MSI as a deterministic fallback.
+    param([int]$WindowsBuild = 0)
+
+    # On Windows 10 (build < 22000), pin to Microsoft-signed stable WSL 2.6.2 to
+    # avoid the WSL 2.7.x Windows 10 startup regression. On Windows 11, prefer
+    # the official CLI update and fall back to Microsoft's signed MSI.
+    $wslConfig = Get-WslMsiDownloadConfig -WindowsBuild $WindowsBuild
+    Save-WslDiagnostics @{ wsl_install_strategy = $wslConfig.Reason; wsl_pinned_version = $wslConfig.PinnedVersion }
     $updateExitCode = -1
-    if (Get-Command wsl.exe -ErrorAction SilentlyContinue) {
+    $wslExe = Resolve-WslExecutable
+    if ($wslConfig.PreferWebUpdate -and $wslExe) {
         Info '尝试通过 Microsoft WSL 更新命令安装运行时...'
+        $prevWslUtf8 = $env:WSL_UTF8
         try {
-            $updateExitCode = Invoke-Native { wsl.exe --update --web-download 2>&1 }
+            $env:WSL_UTF8 = '1'
+            $updateExitCode = Invoke-Native { & $wslExe --update --web-download 2>&1 }
         } catch {
             $updateExitCode = -1
+        } finally {
+            if ($null -eq $prevWslUtf8) {
+                Remove-Item Env:WSL_UTF8 -ErrorAction SilentlyContinue
+            } else {
+                $env:WSL_UTF8 = $prevWslUtf8
+            }
         }
         Save-WslDiagnostics @{ update_exit_code = $updateExitCode; update_method = 'wsl-update-web-download' }
         if ($updateExitCode -eq 0 -and (Test-InstalledWslVersion)) { return 0 }
@@ -252,11 +282,15 @@ function Install-WslMsiPackage {
     }
 
     $msiUrl = $null
-    try {
-        $rel = Invoke-RestMethod 'https://api.github.com/repos/microsoft/WSL/releases/latest' -TimeoutSec 30
-        $msiUrl = ($rel.assets | Where-Object { $_.name -match '^wsl\..*x64\.msi$' } | Select-Object -First 1).browser_download_url
-    } catch { Warn '获取最新 WSL 版本号失败，使用已知稳定版本' }
-    if (-not $msiUrl) { $msiUrl = 'https://github.com/microsoft/WSL/releases/download/2.7.13/wsl.2.7.13.0.x64.msi' }
+    if ($wslConfig.AllowLatestApi) {
+        try {
+            $rel = Invoke-RestMethod 'https://api.github.com/repos/microsoft/WSL/releases/latest' -TimeoutSec 30
+            $msiUrl = ($rel.assets | Where-Object { $_.name -match '^wsl\..*x64\.msi$' } | Select-Object -First 1).browser_download_url
+        } catch { Warn '获取最新 WSL 版本号失败，使用已知稳定版本' }
+    } else {
+        Info "Windows 10 环境将使用已验证稳定的 Microsoft WSL $($wslConfig.PinnedVersion) 官方签名安装包..."
+    }
+    if (-not $msiUrl) { $msiUrl = $wslConfig.FallbackUrl }
 
     $cacheDir = Join-Path $env:LOCALAPPDATA 'Augura\cache'
     [void](New-Item -ItemType Directory -Force -Path $cacheDir)
@@ -303,7 +337,8 @@ Write-Host ''
 
 Write-InstallSetupState -Step 'preflight'
 $os = Get-CimInstance Win32_OperatingSystem
-$compatibility = Get-WindowsCompatibility -Caption $os.Caption -Version $os.Version -ProductType $os.ProductType -OSArchitecture $os.OSArchitecture -ProcessorArchitecture $env:PROCESSOR_ARCHITECTURE
+$ubr = Get-WindowsUpdateBuildRevision
+$compatibility = Get-WindowsCompatibility -Caption $os.Caption -Version $os.Version -ProductType $os.ProductType -OSArchitecture $os.OSArchitecture -ProcessorArchitecture $env:PROCESSOR_ARCHITECTURE -Ubr $ubr
 if (-not $compatibility.Allowed) {
     Write-InstallSetupState -Step 'failed_recoverable' -ErrorCode $compatibility.Code
     Fatal $compatibility.Message
@@ -323,7 +358,10 @@ if (-not $compatibility.Allowed) {
     }
     $wslRuntime = Get-WslRuntimeInfo
     Save-WslDiagnostics @{
+        windows_build = $compatibility.Build
+        windows_ubr = $compatibility.Ubr
         precheck_command_found = $wslRuntime.CommandFound
+        wsl_exe_path = $wslRuntime.ExecutablePath
         precheck_version_exit_code = $wslRuntime.VersionExitCode
         precheck_version = $wslRuntime.Version
         wsl_feature_state = $wslRuntime.WslFeatureState
@@ -354,7 +392,7 @@ if (-not $compatibility.Allowed) {
             $setupState.current_step = 'installing_dependencies'
             Write-SetupState -Path $env:AUGURA_SETUP_STATE_PATH -State $setupState
             Info '正在通过官方 MSI 自动修复 WSL2，可能弹出系统授权窗口...'
-            $msiExit = Install-WslMsiPackage
+            $msiExit = Install-WslMsiPackage -WindowsBuild $compatibility.Build
             if (-not (Test-SetupSuccessExitCode -Code $msiExit)) {
                 Write-InstallSetupState -Step 'failed_recoverable' -ErrorCode 'WSL_PACKAGE_INSTALL_FAILED'
                 Fatal "WSL MSI 自动修复未完成（退出码 $msiExit）。请导出诊断并联系支持，不需要输入命令。"
@@ -386,7 +424,7 @@ exit 0
             Fatal "Windows 功能自动配置失败（DISM 退出码 $($dism.ExitCode)）。请导出诊断并联系支持，不需要输入命令。"
         }
 
-        $msiExit = Install-WslMsiPackage
+        $msiExit = Install-WslMsiPackage -WindowsBuild $compatibility.Build
         if (-not (Test-SetupSuccessExitCode -Code $msiExit)) {
             Write-InstallSetupState -Step 'failed_recoverable' -ErrorCode 'WSL_PACKAGE_INSTALL_FAILED'
             Fatal "WSL2 自动安装失败（退出码 $msiExit）。请导出诊断并联系支持，不需要手动安装。"
@@ -914,7 +952,8 @@ function Install-ImagesViaMirror {
             Warn "镜像站没有提供发行版要求的 digest：$mirrorImage"
             return $false
         }
-        $serviceName = if ($parts[0] -match 'augura-api$') { 'api' } elseif ($parts[0] -match 'augura-web$') { 'web' } else { '' }
+        $repoWithoutTag = $parts[0] -replace ':[^/:]+$', ''
+        $serviceName = if ($repoWithoutTag -match '(^|/)augura-api$') { 'api' } elseif ($repoWithoutTag -match '(^|/)augura-web$') { 'web' } else { '' }
         if (-not $serviceName) { Warn "发行清单中的镜像服务名无效：$img"; return $false }
         $overrideImages[$serviceName] = $mirrorImage
     }

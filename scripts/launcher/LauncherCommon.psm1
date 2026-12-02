@@ -630,5 +630,5 @@ Export-ModuleMember -Function @(
     'Export-LauncherDiagnostics', 'Initialize-AuguraDockerPath', 'Test-LauncherSetupRequired',
     'Resolve-LauncherProjectRoot', 'Test-LauncherHealthyDeployment',
     'Initialize-AuguraComposeEnvironment', 'Test-AuguraEndpointsHealthy',
-    'Start-AuguraComposeServices'
+    'Start-AuguraComposeServices', 'Protect-LauncherDiagnosticText'
 )

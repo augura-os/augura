@@ -1,11 +1,11 @@
 #ifndef AppVersion
-  #define AppVersion "0.14.0"
+  #define AppVersion "0.14.1"
 #endif
 #ifndef AppVerName
-  #define AppVerName "Augura 0.14.0"
+  #define AppVerName "Augura 0.14.1"
 #endif
 #ifndef OutputBaseFilename
-  #define OutputBaseFilename "Augura-Setup-v0.14.0"
+  #define OutputBaseFilename "Augura-Setup-v0.14.1"
 #endif
 #ifndef SourceRoot
   #define SourceRoot "..\.."

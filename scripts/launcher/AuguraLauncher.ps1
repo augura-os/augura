@@ -146,14 +146,15 @@ function Start-SetupFlow {
     if (-not $ResumeSetup) {
         try {
             $os = Get-CimInstance Win32_OperatingSystem -ErrorAction Stop
-            $compatibility = Get-WindowsCompatibility -Caption $os.Caption -Version $os.Version -ProductType $os.ProductType -OSArchitecture $os.OSArchitecture -ProcessorArchitecture $env:PROCESSOR_ARCHITECTURE
+            $ubr = Get-WindowsUpdateBuildRevision
+            $compatibility = Get-WindowsCompatibility -Caption $os.Caption -Version $os.Version -ProductType $os.ProductType -OSArchitecture $os.OSArchitecture -ProcessorArchitecture $env:PROCESSOR_ARCHITECTURE -Ubr $ubr
             foreach ($warning in $compatibility.Warnings) {
                 $answer = [System.Windows.Forms.MessageBox]::Show(
                     $form,
-                    "$warning`n`n若设备没有有效的 Windows 延长安全更新或其他受支持服务，建议先升级到仍受支持的 Windows 11。是否仍要继续安装？",
-                    'Windows 支持状态提示',
+                    "$warning`n`n是否继续安装？",
+                    'Windows 兼容性提示',
                     [System.Windows.Forms.MessageBoxButtons]::YesNo,
-                    [System.Windows.Forms.MessageBoxIcon]::Warning
+                    [System.Windows.Forms.MessageBoxIcon]::Information
                 )
                 if ($answer -ne [System.Windows.Forms.DialogResult]::Yes) { return }
             }
@@ -269,7 +270,8 @@ function Start-SetupFlow {
                 }
                 return
             }
-            $message = Get-SetupUserMessage -Code $code
+            $details = Protect-LauncherDiagnosticText -Text ([string]$state.last_error_detail)
+            $message = Get-SetupUserMessage -Code $code -Details $details
             [void][System.Windows.Forms.MessageBox]::Show($form, "$message`n`n可以从当前步骤重试，无需从头安装。", '安装未完成')
         } catch {
             $script:RecentError = $_.Exception.Message
@@ -467,6 +469,43 @@ function Show-RestorePasswordDialog {
     return ConvertTo-SecureString $password.Text -AsPlainText -Force
 }
 
+function Start-RestoreOperation {
+    param([switch]$SkipSafetyBackup)
+    $script:RestoreSkipSafetyBackup = $SkipSafetyBackup.IsPresent
+    $operationName = if ($SkipSafetyBackup) {
+        '正在按灾难恢复模式还原数据；你已确认跳过当前数据安全备份。'
+    } else {
+        '正在恢复数据；系统会先创建当前数据的安全备份。'
+    }
+    Start-ScriptOperation -Name $operationName -ScriptPath (Join-Path $PSScriptRoot '../local-backup/Restore.ps1') -Parameters @{
+        ArchivePath = $script:RestorePath
+        ProjectRoot = $ProjectRoot
+        Password = $script:RestorePassword
+        ConfirmRestore = $true
+        SkipSafetyBackup = $script:RestoreSkipSafetyBackup
+    } -Completion {
+        param($RestoreOutput, $RestoreError)
+        if ($RestoreError -and -not $script:RestoreSkipSafetyBackup -and $RestoreError -match 'SAFETY_BACKUP_FAILED') {
+            $answer = [System.Windows.Forms.MessageBox]::Show(
+                $form,
+                "无法创建当前数据的安全备份。只有在当前数据已损坏、且你确认不再保留当前数据时，才应跳过安全备份继续恢复。`n`n是否确认以灾难恢复模式继续？",
+                '需要灾难恢复确认',
+                [System.Windows.Forms.MessageBoxButtons]::YesNo,
+                [System.Windows.Forms.MessageBoxIcon]::Warning
+            )
+            if ($answer -eq [System.Windows.Forms.DialogResult]::Yes) {
+                Start-RestoreOperation -SkipSafetyBackup
+                return
+            }
+        } elseif ($RestoreError) {
+            [void][System.Windows.Forms.MessageBox]::Show("恢复失败：$RestoreError`n请导出诊断并检查安全备份提示。", '恢复失败')
+        } else {
+            [void][System.Windows.Forms.MessageBox]::Show('恢复已完成，服务健康检查通过。', '恢复成功')
+        }
+        Refresh-LauncherStatus
+    }
+}
+
 function Start-RestoreFlow {
     if ($script:Busy) {
         [void][System.Windows.Forms.MessageBox]::Show($form, '另一项操作正在进行，请等待完成。', '请稍候')
@@ -503,20 +542,7 @@ function Start-RestoreFlow {
                 return
             }
             Set-OperationBusy -Busy $false
-            Start-ScriptOperation -Name '正在恢复数据；系统会先创建当前数据的安全备份。' -ScriptPath (Join-Path $PSScriptRoot '../local-backup/Restore.ps1') -Parameters @{
-                ArchivePath = $script:RestorePath
-                ProjectRoot = $ProjectRoot
-                Password = $script:RestorePassword
-                ConfirmRestore = $true
-            } -Completion {
-                param($RestoreOutput, $RestoreError)
-                if ($RestoreError) {
-                    [void][System.Windows.Forms.MessageBox]::Show("恢复失败：$RestoreError`n请导出诊断并检查安全备份提示。", '恢复失败')
-                } else {
-                    [void][System.Windows.Forms.MessageBox]::Show('恢复已完成，服务健康检查通过。', '恢复成功')
-                }
-                Refresh-LauncherStatus
-            }
+            Start-RestoreOperation
         } catch {
             [void][System.Windows.Forms.MessageBox]::Show("无法读取备份信息：$($_.Exception.Message)", '恢复失败')
         }

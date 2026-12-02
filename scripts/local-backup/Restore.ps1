@@ -3,7 +3,8 @@ param(
     [Parameter(Mandatory = $true)][string]$ArchivePath,
     [string]$ProjectRoot = '',
     [SecureString]$Password,
-    [switch]$ConfirmRestore
+    [switch]$ConfirmRestore,
+    [switch]$SkipSafetyBackup
 )
 
 Set-StrictMode -Version Latest
@@ -22,7 +23,7 @@ try {
     }
     $ProjectRoot = (Resolve-Path $ProjectRoot).Path
     $ArchivePath = (Resolve-Path $ArchivePath).Path
-    Assert-BackupPrerequisites -ProjectRoot $ProjectRoot
+    $restorePrecheck = Assert-RestorePrerequisites -ProjectRoot $ProjectRoot
     if (-not $ConfirmRestore) {
         throw 'Restore requires -ConfirmRestore. Review the backup version, time and impact before proceeding.'
     }
@@ -48,14 +49,28 @@ try {
     Write-BackupLog "Verified backup $($manifest.backup_id), app version $($manifest.app_version), created $($manifest.created_at)."
 
     $lock = Enter-BackupLock -LockPath (Join-Path $ProjectRoot '.augura-local-backup.lock')
-    $safetyRoot = Join-Path (Split-Path -Parent $ArchivePath) 'safety-before-restore'
-    $backupOutput = & (Join-Path $PSScriptRoot 'Backup.ps1') -ProjectRoot $ProjectRoot -BackupRoot $safetyRoot -Password $Password -SkipLock
-    $safetyBackup = $backupOutput | Where-Object { $_ -match '\.7z$' } | Select-Object -Last 1
-    if (-not $safetyBackup -or -not (Test-Path $safetyBackup)) {
-        throw 'Safety backup path was not produced.'
+    if ($SkipSafetyBackup) {
+        Write-BackupLog -Level 'WARN' -Message "Disaster recovery explicitly requested without a current-data safety backup (missing services: $($restorePrecheck.MissingServices -join ', '))."
+        [void](Invoke-Compose -ProjectRoot $ProjectRoot -Arguments @('up', '-d', 'postgres', 'minio'))
+        $initiallyRunning = @('postgres', 'neo4j', 'minio', 'api', 'worker', 'web')
+    } else {
+        try {
+            if ($restorePrecheck.IsRecoveryMode) {
+                Write-BackupLog -Level 'WARN' -Message "Services are stopped; attempting to start them for a current-data safety backup before restore."
+                [void](Invoke-Compose -ProjectRoot $ProjectRoot -Arguments @('up', '-d'))
+            }
+            $safetyRoot = Join-Path (Split-Path -Parent $ArchivePath) 'safety-before-restore'
+            $backupOutput = & (Join-Path $PSScriptRoot 'Backup.ps1') -ProjectRoot $ProjectRoot -BackupRoot $safetyRoot -Password $Password -SkipLock
+            $safetyBackup = $backupOutput | Where-Object { $_ -match '\.7z$' } | Select-Object -Last 1
+            if (-not $safetyBackup -or -not (Test-Path $safetyBackup)) {
+                throw 'Safety backup path was not produced.'
+            }
+        } catch {
+            throw "SAFETY_BACKUP_FAILED: current data could not be backed up safely. $($_.Exception.Message) Retry after fixing the cause, or explicitly confirm disaster recovery with -SkipSafetyBackup."
+        }
+        Write-BackupLog "Current data safety backup created: $safetyBackup"
+        $initiallyRunning = @(Get-RunningServices -ProjectRoot $ProjectRoot)
     }
-    Write-BackupLog "Current data safety backup created: $safetyBackup"
-    $initiallyRunning = @(Get-RunningServices -ProjectRoot $ProjectRoot)
     $neo4jVolume = Get-ComposeVolumeName -ProjectRoot $ProjectRoot -Service 'neo4j' -Destination '/data'
     $currentDataChanged = $true
     Stop-BackupWriters -ProjectRoot $ProjectRoot

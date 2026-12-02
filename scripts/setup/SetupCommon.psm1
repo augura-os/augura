@@ -1,5 +1,78 @@
 ﻿Set-StrictMode -Version Latest
 
+function Get-WindowsUpdateBuildRevision {
+    [CmdletBinding()]
+    param(
+        [string]$RegistryPath = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
+    )
+
+    try {
+        $props = Get-ItemProperty -Path $RegistryPath -Name 'UBR' -ErrorAction Stop
+        $ubr = 0
+        if ($null -ne $props.UBR -and [int]::TryParse([string]$props.UBR, [ref]$ubr)) {
+            return $ubr
+        }
+    } catch {}
+    return -1
+}
+
+function Get-WslVersionFromOutput {
+    [CmdletBinding()]
+    param(
+        [AllowEmptyString()]
+        [string]$Text = ''
+    )
+
+    if (-not $Text) { return '' }
+    # Strip UTF-16LE null bytes and UTF-8/UTF-16 BOM markers that PowerShell 5.1
+    # can capture when wsl.exe writes UTF-16LE to stdout.
+    $clean = $Text.Replace("`0", '').TrimStart([char]0xFEFF)
+    foreach ($rawLine in ($clean -split "`r?`n")) {
+        $line = $rawLine.Trim()
+        if (-not $line) { continue }
+        # Skip WSLg / Kernel / Windows lines explicitly.
+        if ($line -match '(?i)\bWSLg\b|\bKernel\b|\bWindows\b') { continue }
+        # Match localized labels such as:
+        #   WSL version: 2.6.2.0
+        #   WSL 版本: 2.4.13.0 / WSL 版本： 2.6.2.0
+        #   Version WSL : 2.4.8.0 / Версия WSL: 2.4.8.0 / WSL-Version: 2.5.1.0
+        $match = [regex]::Match($line, '(?i)\bWSL\b[^\r\n:：]{0,24}[:：]\s*(\d+\.\d+(?:\.\d+){0,2})')
+        if ($match.Success) { return $match.Groups[1].Value }
+        $match = [regex]::Match($line, '(?i)^[^\r\n:：]{0,24}\bWSL\b\s*[:：]\s*(\d+\.\d+(?:\.\d+){0,2})')
+        if ($match.Success) { return $match.Groups[1].Value }
+        $match = [regex]::Match($line, '(?i)^\s*WSL\s+(\d+\.\d+(?:\.\d+){0,2})\s*$')
+        if ($match.Success) { return $match.Groups[1].Value }
+    }
+    return ''
+}
+
+function Get-WslMsiDownloadConfig {
+    [CmdletBinding()]
+    param(
+        [int]$WindowsBuild = 0
+    )
+
+    # WSL 2.7.x has a known startup regression on Windows 10 (microsoft/WSL#40696).
+    # Pin Windows 10 (build < 22000) to Microsoft-signed stable WSL 2.6.2 (< 2.6.3, >= 2.1.5).
+    if ($WindowsBuild -gt 0 -and $WindowsBuild -lt 22000) {
+        return [PSCustomObject]@{
+            PreferWebUpdate = $false
+            AllowLatestApi = $false
+            PinnedVersion = '2.6.2'
+            FallbackUrl = 'https://github.com/microsoft/WSL/releases/download/2.6.2/wsl.2.6.2.0.x64.msi'
+            Reason = 'win10-stable-pin'
+        }
+    }
+
+    return [PSCustomObject]@{
+        PreferWebUpdate = $true
+        AllowLatestApi = $true
+        PinnedVersion = '2.6.2'
+        FallbackUrl = 'https://github.com/microsoft/WSL/releases/download/2.6.2/wsl.2.6.2.0.x64.msi'
+        Reason = 'win11-latest-with-stable-fallback'
+    }
+}
+
 function Get-WindowsCompatibility {
     [CmdletBinding()]
     param(
@@ -7,7 +80,8 @@ function Get-WindowsCompatibility {
         [string]$Version = '',
         [int]$ProductType = 1,
         [string]$OSArchitecture = '64-bit',
-        [string]$ProcessorArchitecture = 'AMD64'
+        [string]$ProcessorArchitecture = 'AMD64',
+        [int]$Ubr = -1
     )
 
     $build = 0
@@ -26,21 +100,32 @@ function Get-WindowsCompatibility {
     } elseif ($ProductType -ne 1) {
         $allowed = $false
         $code = 'OS_UNSUPPORTED'
-        $message = '当前 Beta 不支持 Windows Server，请使用受支持的 Windows 10 或 Windows 11 工作站系统。'
+        $message = '当前 Beta 不支持 Windows Server，请使用 Windows 10 22H2（Build 19045+）或 Windows 11 64 位工作站系统。'
     } elseif ($OSArchitecture -notmatch '64' -or $ProcessorArchitecture -ne 'AMD64') {
         $allowed = $false
         $code = 'OS_UNSUPPORTED'
         $message = '当前 Beta 仅支持 Intel/AMD x64，不支持 32 位 Windows 或 ARM64。'
-    } elseif ($build -eq 19045 -or $build -ge 22631) {
+    } elseif ($build -ge 22631) {
         $allowed = $true
-        if ($build -eq 19045 -and $Caption -match '(?i)Windows 10') {
-            $supportStatus = 'compatibility_only'
-            $warnings += 'Windows 10 22H2 reached the end of Microsoft standard support on 2025-10-14. Docker Desktop support requires Windows to remain within Microsoft servicing; continue only if this device is covered by an active servicing program such as ESU.'
+        $supportStatus = 'supported'
+    } elseif ($build -ge 22000) {
+        $allowed = $true
+        $supportStatus = 'compatibility_only'
+        $warnings += "检测到 $Caption（build $build）。建议通过 Windows 更新升级到 Windows 11 23H2（22631）或更高版本以获得最佳兼容性。"
+    } elseif ($build -ge 19045) {
+        if ($Ubr -ge 0 -and $Ubr -lt 2311) {
+            $allowed = $false
+            $code = 'OS_UPDATE_REQUIRED'
+            $message = "检测到 $Caption（19045.$Ubr），缺少 WSL 2 打包版所需的系统累积更新（KB5020030，需 19045.2311 及以上）。请先打开 Windows 更新安装最新补丁后再运行 Augura。"
+            $supportStatus = 'update_required'
+        } else {
+            $allowed = $true
+            $supportStatus = 'supported_win10'
         }
     } else {
         $allowed = $false
         $code = 'OS_UNSUPPORTED'
-        $message = "检测到 $Caption（build $build）。Augura 需要 Windows 10 22H2（19045）或 Windows 11 23H2（22631）及更高版本。"
+        $message = "检测到 $Caption（build $build）。Augura 需要 Windows 10 22H2（Build 19045 及以上）或 Windows 11 64 位系统。"
     }
 
     return [PSCustomObject]@{
@@ -51,6 +136,7 @@ function Get-WindowsCompatibility {
         SupportStatus = $supportStatus
         Caption = $Caption
         Build = $build
+        Ubr = $Ubr
         ProductType = $ProductType
         OSArchitecture = $OSArchitecture
         ProcessorArchitecture = $ProcessorArchitecture
@@ -106,44 +192,51 @@ function Get-DockerHostRequirements {
 
     $blockers = @()
     $warnings = @()
+    $hypervisorPresent = $false
     try {
         $computer = Get-CimInstance Win32_ComputerSystem -ErrorAction Stop
         if ([long]$computer.TotalPhysicalMemory -lt 8GB) {
-            $blockers += 'Docker Desktop requires at least 8 GB of system memory.'
+            $blockers += '系统内存不足 8 GB（Docker Desktop 最低要求 8 GB 内存）。'
         }
+        $hypervisorProperty = $computer.PSObject.Properties['HypervisorPresent']
+        $hypervisorPresent = $hypervisorProperty -and $hypervisorProperty.Value -eq $true
     } catch {
-        $warnings += 'Could not read system memory.'
+        $warnings += '未能读取系统内存容量。'
     }
 
-    try {
-        $processors = @(Get-CimInstance Win32_Processor -ErrorAction Stop)
-        if (-not $processors) {
-            $warnings += 'Could not read processor virtualization capabilities.'
-        } else {
-            foreach ($processor in $processors) {
-                $slat = $processor.PSObject.Properties['SecondLevelAddressTranslationExtensions']
-                if ($slat -and $slat.Value -eq $false) {
-                    $blockers += 'The processor does not report SLAT support, which Docker Desktop requires.'
-                    break
-                }
-                if (-not $slat) { $warnings += 'SLAT support could not be confirmed.' }
+    # Hypervisor 已运行时，Windows 可能把处理器的 SLAT/固件虚拟化属性报告为 False。
+    # 此时不再用这两个属性误杀；未运行或无法确认时才保留原始硬件检查。
+    if (-not $hypervisorPresent) {
+        try {
+            $processors = @(Get-CimInstance Win32_Processor -ErrorAction Stop)
+            if (-not $processors) {
+                $warnings += '未能读取处理器虚拟化能力。'
+            } else {
+                foreach ($processor in $processors) {
+                    $slat = $processor.PSObject.Properties['SecondLevelAddressTranslationExtensions']
+                    if ($slat -and $slat.Value -eq $false) {
+                        $blockers += '当前处理器未报告支持 SLAT（二级地址转换），无法运行 WSL 2 / Docker Desktop。'
+                        break
+                    }
+                    if (-not $slat) { $warnings += '未能确认处理器 SLAT 支持状态。' }
 
-                $firmwareVirtualization = $processor.PSObject.Properties['VirtualizationFirmwareEnabled']
-                if ($firmwareVirtualization -and $firmwareVirtualization.Value -eq $false) {
-                    $blockers += 'Hardware virtualization is disabled in BIOS/UEFI.'
-                    break
+                    $firmwareVirtualization = $processor.PSObject.Properties['VirtualizationFirmwareEnabled']
+                    if ($firmwareVirtualization -and $firmwareVirtualization.Value -eq $false) {
+                        $blockers += 'BIOS/UEFI 中的硬件虚拟化（Intel VT-x / AMD-V）未开启，请重启进入 BIOS 开启后再试。'
+                        break
+                    }
+                    if (-not $firmwareVirtualization) { $warnings += '未能确认 BIOS/UEFI 硬件虚拟化状态。' }
                 }
-                if (-not $firmwareVirtualization) { $warnings += 'BIOS/UEFI virtualization could not be confirmed.' }
             }
+        } catch {
+            $warnings += '未能读取处理器虚拟化能力。'
         }
-    } catch {
-        $warnings += 'Could not read processor virtualization capabilities.'
     }
 
     try {
         $serverService = Get-CimInstance Win32_Service -Filter "Name='LanmanServer'" -ErrorAction Stop
         if (-not $serverService -or $serverService.StartMode -ne 'Auto' -or $serverService.State -ne 'Running') {
-            $blockers += 'The Windows Server (LanmanServer) service must be enabled, set to Automatic, and running.'
+            $blockers += 'Windows 的 Server（LanmanServer）服务未设为自动启动或未运行。请以管理员身份运行：sc config LanmanServer start= auto && net start LanmanServer，然后重试。'
         }
     } catch {
         $warnings += 'Could not confirm the Windows Server (LanmanServer) service state.'
@@ -153,6 +246,7 @@ function Get-DockerHostRequirements {
         Ready = ($blockers.Count -eq 0)
         Blockers = @($blockers | Select-Object -Unique)
         Warnings = @($warnings | Select-Object -Unique)
+        HypervisorPresent = [bool]$hypervisorPresent
     }
 }
 
@@ -258,7 +352,8 @@ function Get-SetupUserMessage {
     )
 
     $messages = @{
-        OS_UNSUPPORTED = '当前 Windows 环境不受支持。请查看系统要求并升级后重试。'
+        OS_UNSUPPORTED = '当前 Windows 版本不受支持。请使用 Windows 10 22H2（Build 19045 及以上）或 Windows 11 64 位系统。'
+        OS_UPDATE_REQUIRED = '当前 Windows 10 22H2 缺少必需的累积更新（需 19045.2311 及以上，含 KB5020030）。请先打开 Windows 更新安装最新补丁后重试。'
         SYSTEM_REQUIREMENTS_UNMET = '当前电脑未满足 Docker Desktop 的硬件或系统服务要求。请按提示处理后重试。'
         VIRTUALIZATION_REQUIRED = '需要开启硬件虚拟化。请按指引进入 BIOS/UEFI 设置后重试。'
         DISK_SPACE_REQUIRED = '可用磁盘空间不足。请释放空间后从当前步骤重试。'
@@ -335,6 +430,7 @@ function Write-SetupError {
 }
 
 Export-ModuleMember -Function @(
+    'Get-WindowsUpdateBuildRevision', 'Get-WslVersionFromOutput', 'Get-WslMsiDownloadConfig',
     'Get-WindowsCompatibility', 'Get-DockerInstallation', 'Get-DockerHostRequirements', 'New-SetupState',
     'Write-SetupState', 'Read-SetupState', 'Register-SetupResume',
     'Unregister-SetupResume', 'Get-SetupUserMessage', 'Format-SetupByteSize',

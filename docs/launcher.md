@@ -75,6 +75,6 @@ Docker 与 WSL 安装包保存在 `%LOCALAPPDATA%\Augura\cache`。下载使用�
 
 ## 构建与验证范围
 
-- 使用 `scripts/installer/Build-Installer.ps1` 调用 Inno Setup 6 编译，并生成 `dist/installer-build-manifest.json`，其中记录安装包 SHA256 和源码文件清单。
-- 当前源码副本未包含 `Invoke-Tests.ps1` 或隔离 Compose 测试脚本；发布前仍需在独立 Windows 环境验证 Launcher、安装、备份和恢复流程。
+- 使用 `scripts/installer/Build-ReleaseBundle.ps1` 调用 Inno Setup 6 编译；API/Web digest 必须显式传入目标 tag 的实际镜像值，脚本生成 Release manifest、资产包和 SHA256SUMS。
+- `scripts/installer/Invoke-InstallerTests.ps1` 提供 AST、核心函数和失败路径回归测试，但不替代独立 Windows/Docker 环境的首启、升级、备份和恢复验收。
 - 本候选包未完成 Windows 10 真机认证，不能将 Windows 10 描述为已认证支持。

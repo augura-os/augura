@@ -14,6 +14,7 @@ param(
     [string]$Neo4jDigest = 'sha256:22ec5cd05a8cbb372fc4bed5e384c30bc75fd92504c72be4462039761b105f61',
     [string]$SiloTag = 'RELEASE.2026-11-12T00-00-00Z',
     [string]$SiloDigest = 'sha256:c20d112390b9a9ce8c11b8af95ad35bcaa62f4759663c09c936cd8d2b511f329',
+    [string]$MirrorRegistry = '',
     [switch]$CompileExe
 )
 
@@ -60,7 +61,21 @@ $apiPinned = "ghcr.io/augura-os/augura-api:${Tag}@${ApiDigest}"
 $webPinned = "ghcr.io/augura-os/augura-web:${Tag}@${WebDigest}"
 $postgresPinned = "postgres:16-alpine@${PostgresDigest}"
 $neo4jPinned = "neo4j:5-community@${Neo4jDigest}"
-$siloPinned = "docker.io/pgsty/silo@${SiloDigest}"
+$siloPinned = "docker.io/pgsty/silo:${SiloTag}@${SiloDigest}"
+$MirrorRegistry = $MirrorRegistry.Trim().TrimEnd('/')
+if ($MirrorRegistry -and ($MirrorRegistry -notmatch '^[A-Za-z0-9.-]+(?::[0-9]{1,5})?(?:/[A-Za-z0-9._-]+)+$')) {
+    throw 'MirrorRegistry must be a complete registry host and namespace path without a URL scheme.'
+}
+function Get-ImageCandidates([string]$Official, [string]$MirrorPath, [string]$PublicFallback) {
+    $candidates = @($Official)
+    if ($MirrorRegistry) {
+        $officialName = $Official.Split('@')[0]
+        $tag = $officialName.Substring($officialName.LastIndexOf(':'))
+        $candidates += "$MirrorRegistry/${MirrorPath}${tag}@$($Official.Split('@')[1])"
+    }
+    $candidates += $PublicFallback
+    return @($candidates | Select-Object -Unique)
+}
 
 # 1. Generate docker-compose.release.yml from repo docker-compose.yml, pinning all image digests
 #    and replacing legacy MinIO images with pinned pgsty/silo + mcli compatibility.
@@ -153,11 +168,11 @@ try {
             status = 'unsigned-beta'
         }
         images = @(
-            [ordered]@{ source = 'ghcr.io/augura-os/augura-api'; reference = "ghcr.io/augura-os/augura-api:${Tag}"; digest = $ApiDigest; pinned = $apiPinned },
-            [ordered]@{ source = 'ghcr.io/augura-os/augura-web'; reference = "ghcr.io/augura-os/augura-web:${Tag}"; digest = $WebDigest; pinned = $webPinned },
-            [ordered]@{ source = 'postgres'; reference = 'postgres:16-alpine'; digest = $PostgresDigest; pinned = $postgresPinned },
-            [ordered]@{ source = 'neo4j'; reference = 'neo4j:5-community'; digest = $Neo4jDigest; pinned = $neo4jPinned },
-            [ordered]@{ source = 'docker.io/pgsty/silo'; reference = "docker.io/pgsty/silo:${SiloTag}"; digest = $SiloDigest; pinned = $siloPinned }
+            [ordered]@{ source = 'ghcr.io/augura-os/augura-api'; reference = "ghcr.io/augura-os/augura-api:${Tag}"; digest = $ApiDigest; pinned = $apiPinned; candidates = @(Get-ImageCandidates $apiPinned 'augura-api' "ghcr.nju.edu.cn/augura-os/augura-api:${Tag}@${ApiDigest}") },
+            [ordered]@{ source = 'ghcr.io/augura-os/augura-web'; reference = "ghcr.io/augura-os/augura-web:${Tag}"; digest = $WebDigest; pinned = $webPinned; candidates = @(Get-ImageCandidates $webPinned 'augura-web' "ghcr.nju.edu.cn/augura-os/augura-web:${Tag}@${WebDigest}") },
+            [ordered]@{ source = 'postgres'; reference = 'postgres:16-alpine'; digest = $PostgresDigest; pinned = $postgresPinned; candidates = @(Get-ImageCandidates $postgresPinned 'postgres' "docker.m.daocloud.io/library/postgres:16-alpine@${PostgresDigest}") },
+            [ordered]@{ source = 'neo4j'; reference = 'neo4j:5-community'; digest = $Neo4jDigest; pinned = $neo4jPinned; candidates = @(Get-ImageCandidates $neo4jPinned 'neo4j' "docker.m.daocloud.io/library/neo4j:5-community@${Neo4jDigest}") },
+            [ordered]@{ source = 'docker.io/pgsty/silo'; reference = "docker.io/pgsty/silo:${SiloTag}"; digest = $SiloDigest; pinned = $siloPinned; candidates = @(Get-ImageCandidates $siloPinned 'silo' "docker.m.daocloud.io/pgsty/silo:${SiloTag}@${SiloDigest}") }
         )
         assets = $assetEntries
     }

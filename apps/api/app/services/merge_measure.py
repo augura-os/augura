@@ -67,6 +67,20 @@ AUTO_MERGE_DERIVATION_FACTORS = (
 TIER2_MAX_DIVERGENT_SEGMENTS = 2
 
 
+def _same_frame_aspect(source_meta: VideoMeta, target_meta: VideoMeta) -> bool:
+    """判断两段视频是否同画幅（宽高比相对偏差 ≤ 5%），拒绝横竖版或缺失分辨率。"""
+    if (
+        source_meta.width <= 0
+        or source_meta.height <= 0
+        or target_meta.width <= 0
+        or target_meta.height <= 0
+    ):
+        return False
+    ratio_a = source_meta.width / source_meta.height
+    ratio_b = target_meta.width / target_meta.height
+    return abs(ratio_a - ratio_b) / max(ratio_a, ratio_b) <= 0.05
+
+
 def tier2_factor(
     diff: VariantDiff, source_meta: VideoMeta, target_meta: VideoMeta
 ) -> str | None:
@@ -84,7 +98,8 @@ def tier2_factor(
     ):
         return "center-crop-match"
     if (
-        diff.longest_contiguous_run_sec >= MIN_CONTIGUOUS_RUN_SEC_FOR_AUTO
+        _same_frame_aspect(source_meta, target_meta)
+        and diff.longest_contiguous_run_sec >= MIN_CONTIGUOUS_RUN_SEC_FOR_AUTO
         and diff.aligned_fraction >= MIN_ALIGNED_FRACTION_FOR_CONTIGUOUS_AUTO
         and len(diff.divergent_segments) <= TIER2_MAX_DIVERGENT_SEGMENTS
     ):

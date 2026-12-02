@@ -57,15 +57,17 @@ def record_auto_cluster(
     variant_id: str,
     source_name: str,
     evidence: str,
+    source_creative_id: str | None = None,
+    source_dna_id: str | None = None,
 ) -> AutoMergeRecord:
     """记录入库 _cluster() 自动归入的可逆审计快照（不 commit，随调用方事务）。"""
     record = AutoMergeRecord(
         kind="cluster",
         target_creative_id=target.id,
         target_creative_name=target.name,
-        source_creative_id=None,
+        source_creative_id=source_creative_id,
         source_creative_name=source_name,
-        source_dna_id=None,
+        source_dna_id=source_dna_id,
         moved_variant_ids=[variant_id],
         evidence=evidence,
     )
@@ -137,6 +139,7 @@ def merge_creatives(
     source_id = source.id
     source_name = source.name
     source_dna_id = source.dna_id
+    target_dna_id_before = target.dna_id
     variant_repo = VariantRepository(db)
     source_variants = variant_repo.list_by_creative(source_id)
     moved_variant_ids = [variant.id for variant in source_variants]
@@ -187,6 +190,8 @@ def merge_creatives(
                 source_creative_id=source_id,
                 source_creative_name=source_name,
                 source_dna_id=source_dna_id,
+                target_dna_id_before=target_dna_id_before,
+                dna_inherited=inherited_dna is not None,
                 moved_variant_ids=moved_variant_ids,
                 evidence=evidence,
             )
@@ -325,8 +330,9 @@ def _resolve_undo_state(
     """
     if record.undone_at is not None or not record.moved_variant_ids:
         return None, [], 0
-    variants = VariantRepository(db).get_many(record.moved_variant_ids)
-    if not variants:
+    expected_ids = list(dict.fromkeys(record.moved_variant_ids))
+    variants = VariantRepository(db).get_many(expected_ids)
+    if len(variants) != len(expected_ids):
         return None, [], 0
     creative_ids = {variant.creative_id for variant in variants}
     if len(creative_ids) != 1:
@@ -438,6 +444,37 @@ def _upsert_undo_split_ruling(
     db.flush()
 
 
+def _should_revert_inherited_target_dna(
+    db: Session,
+    record: AutoMergeRecord,
+    current_target: Creative,
+) -> bool:
+    """仅回滚本记录明确发生的 DNA 继承；旧记录和未继承合并不做猜测。"""
+    if (
+        record.kind != "merge"
+        or record.dna_inherited is not True
+        or record.target_dna_id_before is not None
+        or record.source_dna_id is None
+        or current_target.id != record.target_creative_id
+        or current_target.dna_id != record.source_dna_id
+    ):
+        return False
+    if record.created_at is not None:
+        later_dna_change = db.scalars(
+            select(EditLog)
+            .where(
+                EditLog.entity_type == "creative",
+                EditLog.entity_id == current_target.id,
+                EditLog.field == "dna_id",
+                EditLog.created_at > record.created_at,
+            )
+            .limit(1)
+        ).first()
+        if later_dna_change is not None:
+            return False
+    return True
+
+
 def undo_auto_merge(
     db: Session,
     settings: Settings,
@@ -446,8 +483,12 @@ def undo_auto_merge(
     reason: str = "",
     commit: bool = True,
 ) -> tuple[Creative, AutoMergeRecordOut]:
-    """一键撤销一次自动合并或入库直通：精准还原节点 + 写 SplitRuling + 计入改判率。"""
-    record = db.get(AutoMergeRecord, record_id)
+    """撤销一次自动合并/归入：移回或拆出变体 + 写 SplitRuling + 计入改判率。"""
+    record = db.scalars(
+        select(AutoMergeRecord)
+        .where(AutoMergeRecord.id == record_id)
+        .with_for_update()
+    ).first()
     if record is None:
         raise ApiError(
             404,
@@ -508,17 +549,48 @@ def undo_auto_merge(
         if dna_candidate is not None and dna_candidate.status == "active":
             restored_dna = dna_candidate
 
-    restored = creative_repo.create(
-        name=restored_name,
-        representative_embedding=mean_embeddings(member_vectors),
-        embedding_count=len(member_vectors),
-        representative_text=" ".join([restored_name, *restored_tags]),
+    # 41-01: 若原 Creative 仍存在（如重分析把单条变体移出原族），优先移回原 Creative 而非新建族 C
+    existing_source = (
+        creative_repo.get(record.source_creative_id)
+        if record.source_creative_id
+        else None
     )
-    if restored_dna is not None:
-        restored.dna_id = restored_dna.id
+    if existing_source is not None and existing_source.id != current_target.id:
+        restored = existing_source
+        if restored.dna_id is None and restored_dna is not None:
+            restored.dna_id = restored_dna.id
+        for variant in variants:
+            variant_repo.move_to_creative(variant, restored.id)
+        recompute_creative_representative(db, restored)
+    else:
+        restored = creative_repo.create(
+            name=restored_name,
+            representative_embedding=mean_embeddings(member_vectors),
+            embedding_count=len(member_vectors),
+            representative_text=" ".join([restored_name, *restored_tags]),
+        )
+        if restored_dna is not None:
+            restored.dna_id = restored_dna.id
+        for variant in variants:
+            variant_repo.move_to_creative(variant, restored.id)
 
-    for variant in variants:
-        variant_repo.move_to_creative(variant, restored.id)
+    # 41-04: 若 target 的 DNA 是本次合并从 source 继承且未经后续人工修改，随撤销一并回滚
+    reverted_target_dna: CreativeDNA | None = None
+    if _should_revert_inherited_target_dna(db, record, current_target):
+        reverted_target_dna = restored_dna or db.get(CreativeDNA, record.source_dna_id)
+        current_target.dna_id = None
+        EditLogRepository(db).record(
+            entity_type="creative",
+            entity_id=current_target.id,
+            action="revert_dna",
+            field="dna_id_inherit",
+            old_value=(
+                f"{reverted_target_dna.code} {reverted_target_dna.name}"
+                if reverted_target_dna is not None
+                else str(record.source_dna_id)
+            ),
+            new_value="",
+        )
 
     recompute_creative_representative(db, current_target)
 

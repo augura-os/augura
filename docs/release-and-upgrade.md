@@ -12,7 +12,7 @@
 ## 生成器
 
 ```powershell
-python apps/api/scripts/build_release.py --root . --output <发行输出目录> --version vX.Y.Z --image <固定镜像@digest>
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/installer/Build-ReleaseBundle.ps1 -OutputDir "<发行输出目录>" -Version vX.Y.Z -ApiDigest "<实际 API digest>" -WebDigest "<实际 Web digest>"
 ```
 
 生成器要求：
@@ -23,15 +23,15 @@ python apps/api/scripts/build_release.py --root . --output <发行输出目录> 
 - 渲染 Compose 时移除开发 `build` 块，只保留固定镜像引用。
 - 复制发行脚本并保留相对目录，避免同名文件覆盖。
 
-`.github/workflows/publish-images.yml` 只在真实 tag 推送后构建镜像、读取 digest 并生成候选包。开源 Beta 由维护者在检查候选包后上传 GitHub Release，工作流不自动公开下载。
+`.github/workflows/publish-images.yml` 只在真实 tag 推送后构建并发布 API/Web 镜像。工作流不会生成或公开完整安装候选包；维护者必须在工作流成功后读取实际镜像 digest，再运行 `scripts/installer/Build-ReleaseBundle.ps1` 生成候选包并上传 GitHub Release。
 
 ## Beta 包验证
 
 ```powershell
-powershell -NoProfile -File scripts/release/Test-ReleasePackage.ps1 -ReleaseDirectory <发行目录>
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/installer/Invoke-InstallerTests.ps1
 ```
 
-验证清单结构、固定 digest、资产大小和 SHA256。开源 Beta 不要求 Authenticode 证书；`-RequireSignature` 仅保留给未来需要商业签名分发的场景。Beta 仍保留固定版本、备份恢复、隐私检查和升级来源门禁，但不采用正式商业发行流程。
+验证脚本语法、核心函数、隐私边界和已覆盖的失败路径。`Build-ReleaseBundle.ps1` 另生成清单、资产大小和 SHA256SUMS；发布前必须逐项核对实际文件哈希。开源 Beta 不要求 Authenticode 证书，但不采用正式商业发行流程。
 
 ## 安装校验
 
@@ -39,13 +39,13 @@ Windows 安装器默认选择最新的完整稳定 Release；如果 GitHub 的�
 
 可显式指定 `AUGURA_RELEASE_VERSION` 固定安装版本。自定义/备用下载源仍必须提供同一清单并通过相同校验，不能因镜像站而免除 digest 验证。
 
-Docker 引擎已健康时，Windows 安装器跳过 WSL2 安装检查；非交互升级遇到 WSL2 不可用会停止，不自动修改系统组件。WSL2 安装后如需重启，安装器以退出码 10 结束，升级器不得将其报告为成功。安装完成前会分别检查 API 与 Web 首页；`AUGURA_API_HEALTH_URL` 和 `AUGURA_WEB_HEALTH_URL` 可覆盖隔离环境的健康检查地址。Launcher 首次安装成功后自动打开 Web 页面；非交互模式不自动打开浏览器。
+Docker 引擎已健康时，Windows 安装器跳过 WSL2 安装检查；非交互升级遇到 WSL2 不可用会停止，不自动修改系统组件。硬件检查优先识别 `HypervisorPresent`，避免 Hypervisor 已运行时 WMI 将 SLAT/固件虚拟化误报为 False。WSL2 安装后如需重启，安装器以退出码 10 结束，升级器不得将其报告为成功。安装完成前会分别检查 API 与 Web 首页；`AUGURA_API_HEALTH_URL` 和 `AUGURA_WEB_HEALTH_URL` 可覆盖隔离环境的健康检查地址。Launcher 首次安装成功后自动打开 Web 页面；非交互模式不自动打开浏览器。
 
 离线或隔离环境可显式设置 `AUGURA_USE_PRELOADED_IMAGES=1`，跳过在线 pull 并使用本机已有镜像。Compose 仍按清单中的固定 digest 启动；缺少对应镜像时启动会失败，因此该选项不会绕过镜像固定或资产哈希校验。
 
-Windows Beta 启动器会在验证发行清单和固定 Compose 的 SHA256 后，额外写入 `.augura-storage-compat.yml`。上游 MinIO Community 已停止提供预构建社区发行物，旧发行版 Compose 中的 `minio/minio` 和 `minio/mc` Docker Hub 引用可能已无法拉取；启动器因此把这两个服务映射到固定 digest 的 PGSTY SILO 镜像，初始化服务使用镜像内匹配的 mcli。SILO 保持 S3 API、`MINIO_*` 环境变量和 MinIO 数据格式兼容；启动器另外下载同一发行标签的 Windows x64 mcli ZIP，并校验固定 SHA256，再用它创建素材桶、应用用户和最小权限策略。临时客户端配置目录在初始化后删除。原始发布 Compose 和发布资产哈希记录不会被改写。
+Windows Beta 启动器会在验证发行清单和固定 Compose 的 SHA256 后，额外写入 `.augura-storage-compat.yml`。上游 MinIO Community 已停止提供预构建社区发行物，旧发行版 Compose 中的 `minio/minio` 和 `minio/mc` Docker Hub 引用可能已无法拉取；启动器因此把这两个服务映射到固定 digest 的 PGSTY SILO 镜像。安装器直接调用运行中 Silo 容器内置的 mcli，通过临时 env-file 和标准输入创建素材桶、应用账号并授权，不再下载独立 Windows mcli。临时凭据文件和容器内客户端配置在结束后删除。原始发布资产不会被改写；仅对运行时端口映射所做的本地修改会同步记录到本地哈希文件。
 
-当前固定容器版本为 `RELEASE.2026-11-12T00-00-00Z`：SILO `sha256:c20d112390b9a9ce8c11b8af95ad35bcaa62f4759663c09c936cd8d2b511f329`；Windows x64 mcli 安装包 SHA256 为 `dab3b7d61ced27a92a469bfeaf71619c9dd70ed53afb6c313b7d0553b66a4313`。更换该兼容版本必须复核发行来源、digest、Windows 客户端资产摘要、应用的 S3/IAM 初始化流程，再更新启动器。
+当前固定容器版本为 `RELEASE.2026-11-12T00-00-00Z`：SILO `sha256:c20d112390b9a9ce8c11b8af95ad35bcaa62f4759663c09c936cd8d2b511f329`。更换兼容版本必须复核发行来源、digest、应用的 S3/IAM 初始化流程，再更新启动器。
 
 ## 升级前强制备份
 
@@ -57,7 +57,7 @@ Windows 安装器在健康检查成功后写入 `.release-version`。同一版�
 
 清单 `upgrade.from_versions` 为空表示尚未认证任何来源版本，不表示可以从任意版本升级。实际升级范围需在发行评审中显式填写。shell 安装脚本尚无等价的全资产升级流程，不得作为已认证升级入口。
 
-`scripts/release/Invoke-Tests.ps1` 包含正常升级和安装器退出码 42 的合成故障注入，验证版本记录、原始状态、安全备份及调用方环境。它们只是编排回归，不等同于 A06/A07 所要求的真实 Docker 旧版本、迁移和业务数据验收。
+`scripts/installer/Invoke-InstallerTests.ps1` 覆盖安装器核心函数与部分合成故障路径，但不等同于真实 Docker 旧版本、迁移和业务数据验收。
 
 升级失败后：
 
@@ -68,13 +68,11 @@ Windows 安装器在健康检查成功后写入 `.release-version`。同一版�
 
 ## Windows 开源 Beta 安装器
 
-`scripts/installer/Augura.iss` 使用 Inno Setup 6，候选目标为 Windows 10 22H2（19045）或 Windows 11 23H2+（22631+）的 Intel/AMD x64 系统，按当前用户安装，并提供简体中文向导、开始菜单 Launcher 和可选桌面入口。Windows 10 尚未完成真实环境认证。安装器只部署经过复核的脚本与文档，不打包测试脚本，不引入完整桌面运行时。
+`scripts/installer/Augura-Setup.iss` 使用 Inno Setup 6，候选目标为 Windows 10 22H2（19045）或 Windows 11 23H2+（22631+）的 Intel/AMD x64 系统，按当前用户安装，并提供英文安装向导、中文 Launcher、开始菜单和可选桌面入口。Windows 10 尚未完成真实环境认证。安装器只部署经过复核的脚本与文档，不打包测试脚本，不引入完整桌面运行时。
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts/installer/Build-Installer.ps1 -OutputDir "<Beta 输出目录>"
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts/installer/Invoke-Tests.ps1
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts/setup/Invoke-Tests.ps1
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts/launcher/Invoke-Tests.ps1
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/installer/Build-ReleaseBundle.ps1 -OutputDir "<Beta 输出目录>" -ApiDigest "<目标 tag 的实际 API digest>" -WebDigest "<目标 tag 的实际 Web digest>" -CompileExe
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/installer/Invoke-InstallerTests.ps1
 ```
 
 构建版本必须与 `APP_VERSION` 一致，产物名称包含 `Beta`，构建清单记录大小、SHA256、最低 Windows 版本、目标支持矩阵及 Windows 10 认证状态。隔离测试使用单独目录，不替代真实 Windows 10/11 首启验收。卸载删除安装器部署的程序文件，默认保留 `.env`、uploads 和 Docker 数据卷；彻底删除业务数据不在当前 Beta 中自动执行。

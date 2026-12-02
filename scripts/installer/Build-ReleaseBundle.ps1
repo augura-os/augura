@@ -3,9 +3,13 @@ param(
     [string]$ProjectRoot = '',
     [string]$OutputDir = '',
     [string]$Version = '',
-    [string]$AlembicHead = '0026_auto_merge_records',
-    [string]$ApiDigest = 'sha256:a79dddc41b6c528429778f94ae5f1befedaea1c8313902dc8ec122626a66f113',
-    [string]$WebDigest = 'sha256:2035b7413e55aabff8c9b158fb29a02c43079cb04ac21b8b42c77857d1b6a3b7',
+    [string]$AlembicHead = '0027_auto_merge_dna_snapshot',
+    [Parameter(Mandatory = $true)]
+    [ValidatePattern('^sha256:[0-9a-fA-F]{64}$')]
+    [string]$ApiDigest,
+    [Parameter(Mandatory = $true)]
+    [ValidatePattern('^sha256:[0-9a-fA-F]{64}$')]
+    [string]$WebDigest,
     [string]$PostgresDigest = 'sha256:cf78e76683b9ca8c5733cbbdce6c9262b45b6767934dd0a95e671f9a0fc20685',
     [string]$Neo4jDigest = 'sha256:22ec5cd05a8cbb372fc4bed5e384c30bc75fd92504c72be4462039761b105f61',
     [string]$SiloTag = 'RELEASE.2026-11-12T00-00-00Z',
@@ -21,14 +25,20 @@ if (-not $ProjectRoot) {
 }
 $ProjectRoot = (Resolve-Path $ProjectRoot).Path
 
-if (-not $Version) {
-    $verText = [System.IO.File]::ReadAllText((Join-Path $ProjectRoot 'apps/api/app/version.py'), [System.Text.Encoding]::UTF8)
-    $m = [regex]::Match($verText, 'APP_VERSION\s*=\s*"([^"]+)"')
-    if (-not $m.Success) { throw 'Could not read APP_VERSION from apps/api/app/version.py' }
-    $Version = $m.Groups[1].Value
-}
+$verText = [System.IO.File]::ReadAllText((Join-Path $ProjectRoot 'apps/api/app/version.py'), [System.Text.Encoding]::UTF8)
+$m = [regex]::Match($verText, 'APP_VERSION\s*=\s*"([^"]+)"')
+if (-not $m.Success) { throw 'Could not read APP_VERSION from apps/api/app/version.py' }
+$sourceVersion = $m.Groups[1].Value
+if (-not $Version) { $Version = $sourceVersion }
 $Tag = if ($Version.StartsWith('v')) { $Version } else { "v$Version" }
 $AppVersion = $Tag.TrimStart('v')
+if ($AppVersion -ne $sourceVersion) {
+    throw "Release version $AppVersion does not match APP_VERSION $sourceVersion"
+}
+$AlembicPath = Join-Path $ProjectRoot "apps/api/alembic/versions/$AlembicHead.py"
+if (-not (Test-Path -LiteralPath $AlembicPath -PathType Leaf)) {
+    throw "Alembic head file was not found: $AlembicHead"
+}
 
 if (-not $OutputDir) {
     $OutputDir = Join-Path $ProjectRoot "dist/release-$Tag"
@@ -134,13 +144,13 @@ try {
         generated_at = [DateTime]::UtcNow.ToString('o')
         alembic_head = $AlembicHead
         upgrade = [ordered]@{
-            from_versions = @('v0.12.0', 'v0.12.1', 'v0.13.0', 'legacy-unversioned')
+            from_versions = @('v0.12.0', 'v0.12.1', 'v0.13.0', 'v0.14.0', 'legacy-unversioned')
             requires_full_backup = $true
-            database_rollback = 'alembic downgrade 0025 or restore-required'
+            database_rollback = 'v0.14.0: alembic downgrade 0026; older: restore-required'
         }
         signing = [ordered]@{
-            installer_required_for_public_release = $true
-            status = 'unsigned-at-build'
+            installer_required_for_public_release = $false
+            status = 'unsigned-beta'
         }
         images = @(
             [ordered]@{ source = 'ghcr.io/augura-os/augura-api'; reference = "ghcr.io/augura-os/augura-api:${Tag}"; digest = $ApiDigest; pinned = $apiPinned },

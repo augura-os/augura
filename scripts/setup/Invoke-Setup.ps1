@@ -49,8 +49,10 @@ try {
     Write-SetupState -Path $StatePath -State $state
 
     $os = Get-CimInstance Win32_OperatingSystem
-    $compatibility = Get-WindowsCompatibility -Caption $os.Caption -Version $os.Version -ProductType $os.ProductType -OSArchitecture $os.OSArchitecture -ProcessorArchitecture $env:PROCESSOR_ARCHITECTURE
+    $ubr = Get-WindowsUpdateBuildRevision
+    $compatibility = Get-WindowsCompatibility -Caption $os.Caption -Version $os.Version -ProductType $os.ProductType -OSArchitecture $os.OSArchitecture -ProcessorArchitecture $env:PROCESSOR_ARCHITECTURE -Ubr $ubr
     $state | Add-Member -NotePropertyName 'windows_build' -NotePropertyValue $compatibility.Build -Force
+    $state | Add-Member -NotePropertyName 'windows_ubr' -NotePropertyValue $compatibility.Ubr -Force
     $state | Add-Member -NotePropertyName 'windows_support_status' -NotePropertyValue $compatibility.SupportStatus -Force
     $state | Add-Member -NotePropertyName 'windows_support_warnings' -NotePropertyValue @($compatibility.Warnings) -Force
     Write-SetupState -Path $StatePath -State $state

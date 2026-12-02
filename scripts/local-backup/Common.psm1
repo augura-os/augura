@@ -147,6 +147,24 @@ function Assert-BackupPrerequisites {
     }
 }
 
+function Assert-RestorePrerequisites {
+    param([string]$ProjectRoot)
+    if (-not (Test-Path (Join-Path $ProjectRoot 'docker-compose.yml'))) {
+        throw 'docker-compose.yml was not found in the project directory.'
+    }
+    [void](Get-SevenZipPath)
+    [void](Invoke-NativeCommand -FilePath 'docker' -Arguments @('info', '--format', '{{.ServerVersion}}'))
+    [void](Invoke-Compose -ProjectRoot $ProjectRoot -Arguments @('version'))
+    $allRequired = @('postgres', 'neo4j', 'minio', 'api', 'worker', 'web')
+    $running = @(Get-RunningServices -ProjectRoot $ProjectRoot)
+    $missing = @($allRequired | Where-Object { $_ -notin $running })
+    return [PSCustomObject]@{
+        RunningServices = $running
+        MissingServices = $missing
+        IsRecoveryMode = ($missing.Count -gt 0)
+    }
+}
+
 function Get-ActiveAnalysisJobCount {
     param([string]$ProjectRoot)
     $settings = Get-ProjectSettings -ProjectRoot $ProjectRoot
@@ -235,12 +253,9 @@ function Restore-TreeMirror {
         return
     }
     [void](New-Item -ItemType Directory -Force -Path $Destination)
-    $result = Invoke-NativeCommand -FilePath 'robocopy' -Arguments @(
+    [void](Invoke-NativeCommand -FilePath 'robocopy' -Arguments @(
         $Source, $Destination, '/MIR', '/NFL', '/NDL', '/NJH', '/NJS', '/NP'
-    ) -AllowedExitCodes @(0, 1, 2, 3, 4, 5, 6, 7) -PassThruExitCode
-    if ($result.ExitCode -ge 4) {
-        Write-BackupLog -Level 'WARN' -Message "Robocopy reported mismatches while restoring uploads (exit code $($result.ExitCode)); no copy failure was reported."
-    }
+    ) -AllowedExitCodes @(0, 1, 2, 3))
 }
 
 function Get-ApplicationVersion {
@@ -461,7 +476,7 @@ function Write-BackupSummary {
 Export-ModuleMember -Function @(
     'Write-BackupLog', 'Invoke-NativeCommand', 'Get-ProjectSettings',
     'Get-SevenZipPath', 'ConvertTo-PlainPassword', 'Enter-BackupLock',
-    'Invoke-Compose', 'Get-RunningServices', 'Assert-BackupPrerequisites',
+    'Invoke-Compose', 'Get-RunningServices', 'Assert-BackupPrerequisites', 'Assert-RestorePrerequisites',
     'Get-ActiveAnalysisJobCount', 'Stop-BackupWriters', 'Restore-BackupServices',
     'Wait-BackupHealth', 'Get-ComposeVolumeName', 'Copy-TreeToBackup',
     'Assert-FreeSpace', 'Restore-TreeMirror', 'Get-ApplicationVersion', 'New-BackupManifest',

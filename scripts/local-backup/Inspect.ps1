@@ -15,6 +15,7 @@ try {
         $Password = Read-Host 'Enter the backup encryption password' -AsSecureString
     }
     Test-EncryptedArchive -ArchivePath $ArchivePath -Password $Password
+    Assert-SafeArchiveEntries -ArchivePath $ArchivePath -Password $Password
     $extracted = Join-Path ([System.IO.Path]::GetTempPath()) ('augura-inspect-' + [guid]::NewGuid().ToString('N'))
     [void](New-Item -ItemType Directory -Force -Path $extracted)
     Expand-EncryptedArchive -ArchivePath $ArchivePath -Destination $extracted -Password $Password

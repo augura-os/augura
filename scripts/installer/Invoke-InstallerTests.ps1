@@ -213,7 +213,51 @@ try {
     Remove-Item -LiteralPath $mirrorTestDir -Recurse -Force -ErrorAction SilentlyContinue
 }
 
-# 3i. HypervisorPresent must override known WMI false negatives, without allowing real disabled virtualization.
+# 3i. GHCR mirror preference must react to timeout/slow direct access without weakening fallback behavior.
+$measureFnAst = $installAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Measure-RegistryEndpoint' }, $true)
+$preferenceFnAst = $installAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Select-GhcrMirrorPreference' }, $true)
+Assert-True ($null -ne $measureFnAst -and $null -ne $preferenceFnAst) 'Registry measurement and preference functions must exist'
+$previousForceMirror = $env:AUGURA_FORCE_IMAGE_MIRROR
+$previousDisableMirror = $env:AUGURA_DISABLE_IMAGE_MIRROR
+try {
+    $preferenceTests = {
+        param([string]$MeasureDef, [string]$PreferenceDef)
+        Invoke-Expression $MeasureDef
+        Invoke-Expression $PreferenceDef
+        function Info($Message) { Write-Host $Message }
+        function Measure-RegistryEndpoint([string]$RegistryHost) {
+            if ($RegistryHost -eq 'ghcr.io') {
+                return [PSCustomObject]@{ Host = $RegistryHost; Reachable = $script:DirectReachable; Seconds = $script:DirectSeconds }
+            }
+            return [PSCustomObject]@{ Host = $RegistryHost; Reachable = $script:MirrorReachable; Seconds = $script:MirrorSeconds }
+        }
+        $ImageMirror = 'ghcr.nju.edu.cn'
+        $cases = @(
+            @{ DirectReachable = $false; DirectSeconds = 5.0; MirrorReachable = $true; MirrorSeconds = 0.2; Expected = $true },
+            @{ DirectReachable = $true; DirectSeconds = 3.0; MirrorReachable = $true; MirrorSeconds = 0.3; Expected = $true },
+            @{ DirectReachable = $true; DirectSeconds = 0.5; MirrorReachable = $true; MirrorSeconds = 0.2; Expected = $false },
+            @{ DirectReachable = $false; DirectSeconds = 5.0; MirrorReachable = $false; MirrorSeconds = 5.0; Expected = $false }
+        )
+        foreach ($case in $cases) {
+            $script:DirectReachable = $case.DirectReachable
+            $script:DirectSeconds = $case.DirectSeconds
+            $script:MirrorReachable = $case.MirrorReachable
+            $script:MirrorSeconds = $case.MirrorSeconds
+            $actual = Select-GhcrMirrorPreference
+            if ($actual -ne $case.Expected) { throw "Unexpected mirror preference for case: $($case | ConvertTo-Json -Compress)" }
+        }
+        $env:AUGURA_FORCE_IMAGE_MIRROR = '1'
+        if (-not (Select-GhcrMirrorPreference)) { throw 'Forced mirror preference was ignored.' }
+        return $true
+    }
+    Assert-True (& $preferenceTests $measureFnAst.Extent.Text $preferenceFnAst.Extent.Text) 'Mirror preference tests must pass'
+} finally {
+    if ($null -eq $previousForceMirror) { Remove-Item Env:AUGURA_FORCE_IMAGE_MIRROR -ErrorAction SilentlyContinue } else { $env:AUGURA_FORCE_IMAGE_MIRROR = $previousForceMirror }
+    if ($null -eq $previousDisableMirror) { Remove-Item Env:AUGURA_DISABLE_IMAGE_MIRROR -ErrorAction SilentlyContinue } else { $env:AUGURA_DISABLE_IMAGE_MIRROR = $previousDisableMirror }
+}
+Assert-True ($installText -match '\$preferImageMirror = Select-GhcrMirrorPreference') 'Install flow must select mirror preference before direct retry loops'
+
+# 3j. HypervisorPresent overrides WMI false negatives; real disabled virtualization remains blocked.
 $script:TestHypervisorPresent = $true
 function global:Get-CimInstance {
     param([string]$ClassName, [string]$Filter = '', [object]$ErrorAction = $null)
@@ -244,7 +288,7 @@ try {
     Remove-Item -Path 'Function:Global:Get-CimInstance' -ErrorAction SilentlyContinue
 }
 
-# 3j. Robocopy restore accepts only 0-3; 4-7 must throw before reporting success.
+# 3k. Robocopy restore accepts only 0-3; 4-7 must throw before reporting success.
 $backupModule = Get-Module | Where-Object { $_.Path -eq (Join-Path $ProjectRoot 'scripts/local-backup/Common.psm1') } | Select-Object -First 1
 Assert-True ($null -ne $backupModule) 'Backup Common module must be loaded'
 $originalNativeCommand = $backupModule.ExportedFunctions['Invoke-NativeCommand'].ScriptBlock
@@ -281,7 +325,7 @@ try {
     Remove-Variable -Name 'AuguraTestRobocopyExitCode' -Scope Global -ErrorAction SilentlyContinue
 }
 
-# 3k. Launcher must show sanitized setup details and require an explicit disaster-recovery confirmation.
+# 3l. Launcher must show sanitized setup details and require an explicit disaster-recovery confirmation.
 Import-Module (Join-Path $ProjectRoot 'scripts/launcher/LauncherCommon.psm1') -Force
 $launcherText = [System.IO.File]::ReadAllText((Join-Path $ProjectRoot 'scripts/launcher/AuguraLauncher.ps1'), [System.Text.Encoding]::UTF8)
 Assert-True ($launcherText -match 'Get-SetupUserMessage -Code \$code -Details \$details') 'Launcher must pass last_error_detail to Get-SetupUserMessage'
@@ -292,7 +336,7 @@ $safeDetail = Protect-LauncherDiagnosticText -Text 'provider failed; token=abc12
 $detailMessage = Get-SetupUserMessage -Code 'NETWORK_RETRYABLE' -Details $safeDetail
 Assert-True ($detailMessage.Contains('retry endpoint') -and -not $detailMessage.Contains('abc123')) 'Setup details must remain useful without exposing tokens'
 
-# 3l. Release metadata must be self-consistent and may not inherit stale v0.14.0 digests.
+# 3m. Release metadata must be self-consistent and may not inherit stale v0.14.0 digests.
 $appVersionText = [System.IO.File]::ReadAllText((Join-Path $ProjectRoot 'apps/api/app/version.py'), [System.Text.Encoding]::UTF8)
 $setupIssText = [System.IO.File]::ReadAllText((Join-Path $ProjectRoot 'scripts/installer/Augura-Setup.iss'), [System.Text.Encoding]::UTF8)
 $releaseBuildText = [System.IO.File]::ReadAllText((Join-Path $ProjectRoot 'scripts/installer/Build-ReleaseBundle.ps1'), [System.Text.Encoding]::UTF8)

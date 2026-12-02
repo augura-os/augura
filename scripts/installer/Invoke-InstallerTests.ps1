@@ -255,7 +255,53 @@ try {
     if ($null -eq $previousForceMirror) { Remove-Item Env:AUGURA_FORCE_IMAGE_MIRROR -ErrorAction SilentlyContinue } else { $env:AUGURA_FORCE_IMAGE_MIRROR = $previousForceMirror }
     if ($null -eq $previousDisableMirror) { Remove-Item Env:AUGURA_DISABLE_IMAGE_MIRROR -ErrorAction SilentlyContinue } else { $env:AUGURA_DISABLE_IMAGE_MIRROR = $previousDisableMirror }
 }
-Assert-True ($installText -match '\$preferImageMirror = Select-GhcrMirrorPreference') 'Install flow must select mirror preference before direct retry loops'
+Assert-True ($installText -match 'Select-ReleaseCandidatePreference') 'Install flow must measure release candidate registries before pulling'
+
+# 3i2. Full registry + namespace candidates must cover all services, fail over and preserve digest checks.
+$candidateFnAst = $installAst.Find({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Install-ImagesViaReleaseCandidates' }, $true)
+Assert-True ($null -ne $candidateFnAst) 'Could not locate Install-ImagesViaReleaseCandidates function AST'
+$candidateTestDir = Join-Path ([System.IO.Path]::GetTempPath()) ('augura-candidate-test-' + [guid]::NewGuid().ToString('N'))
+[void](New-Item -ItemType Directory -Force -Path $candidateTestDir)
+Push-Location $candidateTestDir
+try {
+    $candidateSandbox = {
+        param([string]$FnDef, [bool]$WrongDigest)
+        $script:Pulls = @()
+        function Info($m) {}
+        function Warn($m) {}
+        function Invoke-Native([scriptblock]$Cmd) { & $Cmd; return $global:LASTEXITCODE }
+        function Set-AuguraComposeEnvironment([string]$ProjectRoot) {}
+        function docker {
+            $global:LASTEXITCODE = 0
+            if ($args[0] -eq 'pull') {
+                $script:Pulls += $args[1]
+                if ($args[1] -like 'ghcr.io/*') { $global:LASTEXITCODE = 1 }
+                return
+            }
+            if ($WrongDigest) { return '["ccr.ccs.tencentyun.com/augura/api@sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"]' }
+            return '["ccr.ccs.tencentyun.com/augura/api@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"]'
+        }
+        $digest = 'sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+        $sources = @('ghcr.io/augura-os/augura-api', 'ghcr.io/augura-os/augura-web', 'postgres', 'neo4j', 'docker.io/pgsty/silo')
+        $ReleaseImageEntries = @($sources | ForEach-Object {
+            $name = $_.Split('/')[-1]
+            [PSCustomObject]@{ source = $_; digest = $digest; candidates = @("ghcr.io/augura-os/${name}:v0.14.1@${digest}", "ccr.ccs.tencentyun.com/augura/${name}:v0.14.1@${digest}") }
+        })
+        Invoke-Expression $FnDef
+        $result = Install-ImagesViaReleaseCandidates -PreferMirror $true
+        return @($result, ($script:Pulls -notcontains 'ghcr.io/augura-os/augura-api:v0.14.1@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'))
+    }
+    $candidateResult = & $candidateSandbox $candidateFnAst.Extent.Text $false
+    Assert-True ($candidateResult[0] -eq $true -and $candidateResult[1] -eq $true) "Candidate installer must use full TCR namespace paths for all services: $($candidateResult | ConvertTo-Json -Compress)"
+    $candidateYml = [System.IO.File]::ReadAllText((Join-Path $candidateTestDir '.augura-image-mirror.yml'), [System.Text.Encoding]::UTF8)
+    foreach ($service in @('api', 'worker', 'web', 'postgres', 'neo4j', 'minio', 'minio-init')) {
+        Assert-True ($candidateYml -match "(?m)^  ${service}:") "Candidate override must include $service"
+    }
+    Assert-True ((& $candidateSandbox $candidateFnAst.Extent.Text $true)[0] -eq $false) 'Wrong candidate digest must be rejected'
+} finally {
+    Pop-Location
+    Remove-Item -LiteralPath $candidateTestDir -Recurse -Force -ErrorAction SilentlyContinue
+}
 
 # 3j. HypervisorPresent overrides WMI false negatives; real disabled virtualization remains blocked.
 $script:TestHypervisorPresent = $true
@@ -346,6 +392,7 @@ Assert-True ($releaseBuildText -match "AlembicHead = '0027_auto_merge_dna_snapsh
 Assert-True ($releaseBuildText -match "from_versions = @\('v0\.12\.0', 'v0\.12\.1', 'v0\.13\.0', 'v0\.14\.0'") 'v0.14.0 must be an authenticated upgrade source'
 Assert-True ($releaseBuildText -notmatch "ApiDigest\s*=\s*'sha256:") 'API digest must be supplied explicitly'
 Assert-True ($releaseBuildText -notmatch "WebDigest\s*=\s*'sha256:") 'Web digest must be supplied explicitly'
+Assert-True ($releaseBuildText -match 'MirrorRegistry' -and $releaseBuildText -match 'candidates = @\(Get-ImageCandidates') 'Release builder must emit full registry candidates'
 
 Write-Host '[OK] 3. Unit tests (SetupCommon, Hypervisor/WMI, Win10, WSL parser, 44-01/02/03/04, Launcher details, release metadata) passed'
 

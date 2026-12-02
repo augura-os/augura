@@ -705,6 +705,7 @@ Assert-ReleaseAssetHash $composeAsset.sha256 'docker-compose.yml'
 Assert-ReleaseAssetHash $envAsset.sha256 '.env.example'
 $GhcrImages = @($ReleaseManifest.images | Where-Object { $_.source -in @('ghcr.io/augura-os/augura-api', 'ghcr.io/augura-os/augura-web') } | ForEach-Object { $_.pinned })
 if ($GhcrImages.Count -ne 2) { Fatal '发行清单缺少固定 API/Web 镜像' }
+$ReleaseImageEntries = @($ReleaseManifest.images | Where-Object { $_.candidates })
 $hashRecord = @{ 'docker-compose.yml' = $composeAsset.sha256; '.env.example' = $envAsset.sha256 }
 [System.IO.File]::WriteAllText((Join-Path (Get-Location) $hashRecordPath), ($hashRecord | ConvertTo-Json), [System.Text.UTF8Encoding]::new($false))
 Ok '发行清单、固定镜像与部署文件校验通过'
@@ -967,6 +968,76 @@ function Select-GhcrMirrorPreference {
     return $false
 }
 
+function Select-ReleaseCandidatePreference {
+    if ($env:AUGURA_FORCE_IMAGE_MIRROR -eq '1') { return $true }
+    if ($env:AUGURA_DISABLE_IMAGE_MIRROR -eq '1') { return $false }
+    if ($ReleaseImageEntries.Count -ne 5 -or @($ReleaseImageEntries | Where-Object { @($_.candidates).Count -lt 3 }).Count -gt 0) { return $false }
+    $mirrorHost = ([uri]("https://" + $ReleaseImageEntries[0].candidates[1])).Host
+    $direct = Measure-RegistryEndpoint -RegistryHost 'ghcr.io'
+    $mirror = Measure-RegistryEndpoint -RegistryHost $mirrorHost
+    if (-not $mirror.Reachable) { return $false }
+    if (-not $direct.Reachable -or ($direct.Seconds -gt 2.0 -and $direct.Seconds -gt ($mirror.Seconds * 1.5))) {
+        Info "官方镜像源直连不可用或较慢，将优先使用发行清单中的备用 Registry：$mirrorHost。"
+        return $true
+    }
+    return $false
+}
+
+function Install-ImagesViaReleaseCandidates([bool]$PreferMirror) {
+    if ($ReleaseImageEntries.Count -ne 5) { return $false }
+    $overrideImages = @{}
+    $serviceMap = @{
+        'ghcr.io/augura-os/augura-api' = @('api', 'worker')
+        'ghcr.io/augura-os/augura-web' = @('web')
+        'postgres' = @('postgres')
+        'neo4j' = @('neo4j')
+        'docker.io/pgsty/silo' = @('minio', 'minio-init')
+    }
+    foreach ($entry in $ReleaseImageEntries) {
+        $services = $serviceMap[[string]$entry.source]
+        if (-not $services -or $entry.digest -notmatch '^sha256:[0-9a-fA-F]{64}$') { return $false }
+        $candidates = @($entry.candidates)
+        if ($PreferMirror -and $candidates.Count -ge 2) {
+            $candidates = @($candidates[1], $candidates[0]) + @($candidates | Select-Object -Skip 2)
+        }
+        $selected = ''
+        foreach ($candidate in $candidates) {
+            $parts = ([string]$candidate).Split('@')
+            if ($parts.Count -ne 2 -or $parts[1] -ne $entry.digest) {
+                Warn "候选镜像与发行清单 digest 不一致：$candidate"
+                continue
+            }
+            Info "正在拉取固定镜像：$candidate"
+            if ((Invoke-Native { docker pull $candidate }) -ne 0) {
+                Warn "候选源拉取失败，将尝试下一个来源：$candidate"
+                continue
+            }
+            $verifiedDigest = & docker image inspect --format '{{json .RepoDigests}}' $candidate 2>$null
+            if ($LASTEXITCODE -ne 0 -or ($verifiedDigest -join '') -notmatch [regex]::Escape([string]$entry.digest)) {
+                Warn "候选源未提供发行清单要求的 digest：$candidate"
+                continue
+            }
+            $selected = $candidate
+            break
+        }
+        if (-not $selected) {
+            Warn "所有候选源均未通过固定 digest 拉取校验：$($entry.source)"
+            return $false
+        }
+        foreach ($service in $services) { $overrideImages[$service] = $selected }
+    }
+    $lines = @('services:')
+    foreach ($service in @('api', 'worker', 'web', 'postgres', 'neo4j', 'minio', 'minio-init')) {
+        if (-not $overrideImages[$service]) { return $false }
+        $lines += "  ${service}:"
+        $lines += "    image: `"$($overrideImages[$service])`""
+    }
+    $overridePath = Join-Path (Get-Location) '.augura-image-mirror.yml'
+    [System.IO.File]::WriteAllText($overridePath, (($lines -join "`n") + "`n"), [System.Text.UTF8Encoding]::new($false))
+    Set-AuguraComposeEnvironment -ProjectRoot (Get-Location).Path
+    return $true
+}
+
 function Install-ImagesViaMirror {
     Info "尝试通过镜像站 $ImageMirror 拉取 ghcr 镜像..."
     if ($ImageMirror -notmatch '^[A-Za-z0-9.-]+(?::[0-9]{1,5})?$') {
@@ -1154,21 +1225,24 @@ Set-AuguraComposeEnvironment -ProjectRoot (Get-Location).Path
 Write-InstallSetupState -Step 'downloading_release'
 Info '正在拉取镜像（耗时取决于镜像体量与当前网络，可最小化窗口）...'
 $pulled = $false
-$preferImageMirror = Select-GhcrMirrorPreference
-if ($preferImageMirror) {
+$preferImageMirror = if ($ReleaseImageEntries.Count -eq 5) { Select-ReleaseCandidatePreference } else { Select-GhcrMirrorPreference }
+if ($ReleaseImageEntries.Count -eq 5) {
+    $pulled = Install-ImagesViaReleaseCandidates -PreferMirror $preferImageMirror
+    if (-not $pulled) { Warn '发行清单候选源均未能完成拉取，将回退到原有重试流程。' }
+} elseif ($preferImageMirror) {
     if (Install-ImagesViaMirror) {
         $pulled = $true
     } else {
         Warn '镜像站未能完成拉取，将回退到直连重试。'
     }
 }
-if (-not $pulled) {
+if (-not $pulled -and $ReleaseImageEntries.Count -ne 5) {
     for ($i = 1; $i -le 3; $i++) {
         if (Invoke-ComposePull) { $pulled = $true; break }
         Warn "镜像拉取失败（第 $i/3 次，网络中断会自动续传），重试..."
     }
 }
-if (-not $pulled -and -not $preferImageMirror -and (Install-ImagesViaMirror)) { $pulled = $true }
+if (-not $pulled -and $ReleaseImageEntries.Count -ne 5 -and -not $preferImageMirror -and (Install-ImagesViaMirror)) { $pulled = $true }
 if (-not $pulled) {
     Warn '多次拉取失败。国内网络拉取 Docker Hub 镜像通常需要配置镜像加速器。'
     if ($env:AUGURA_SETUP_MODE -eq '1') {

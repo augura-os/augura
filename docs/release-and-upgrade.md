@@ -43,7 +43,7 @@ Docker 引擎已健康时，Windows 安装器跳过 WSL2 安装检查；非交�
 
 离线或隔离环境可显式设置 `AUGURA_USE_PRELOADED_IMAGES=1`，跳过在线 pull 并使用本机已有镜像。Compose 仍按清单中的固定 digest 启动；缺少对应镜像时启动会失败，因此该选项不会绕过镜像固定或资产哈希校验。
 
-首次拉取前，安装器会以带超时的 `/v2/` 小请求比较 `ghcr.io` 与 `AUGURA_IMAGE_MIRROR`（默认 `ghcr.nju.edu.cn`）。直连不可用，或直连超过 2 秒且至少比镜像站慢 50% 时，优先拉取镜像站中的固定 tag + digest API/Web 镜像；测速只决定访问路径，不放宽 digest 校验。可用 `AUGURA_FORCE_IMAGE_MIRROR=1` 强制镜像站，或 `AUGURA_DISABLE_IMAGE_MIRROR=1` 禁用该偏好。
+首次拉取前，安装器会以带超时的 `/v2/` 小请求比较官方源与候选 Registry。新版发行清单可为 API/Web、PostgreSQL、Neo4j、Silo 记录官方地址、完整 Registry + namespace 的候选地址和公共备用地址；安装器逐个尝试候选源，每个来源都必须提供清单中的相同 digest。直连不可用，或直连超过 2 秒且至少比候选 Registry 慢 50% 时优先候选源。旧版清单仍使用 `AUGURA_IMAGE_MIRROR`（默认 `ghcr.nju.edu.cn`）回退 API/Web。可用 `AUGURA_FORCE_IMAGE_MIRROR=1` 强制候选源，或 `AUGURA_DISABLE_IMAGE_MIRROR=1` 禁用该偏好；测速只决定访问路径，不放宽 digest 校验。
 
 Windows Beta 启动器会在验证发行清单和固定 Compose 的 SHA256 后，额外写入 `.augura-storage-compat.yml`。上游 MinIO Community 已停止提供预构建社区发行物，旧发行版 Compose 中的 `minio/minio` 和 `minio/mc` Docker Hub 引用可能已无法拉取；启动器因此把这两个服务映射到固定 digest 的 PGSTY SILO 镜像。安装器直接调用运行中 Silo 容器内置的 mcli，通过临时 env-file 和标准输入创建素材桶、应用账号并授权，不再下载独立 Windows mcli。临时凭据文件和容器内客户端配置在结束后删除。原始发布资产不会被改写；仅对运行时端口映射所做的本地修改会同步记录到本地哈希文件。
 
@@ -73,7 +73,7 @@ Windows 安装器在健康检查成功后写入 `.release-version`。同一版�
 `scripts/installer/Augura-Setup.iss` 使用 Inno Setup 6，候选目标为 Windows 10 22H2（19045）或 Windows 11 23H2+（22631+）的 Intel/AMD x64 系统，按当前用户安装，并提供英文安装向导、中文 Launcher、开始菜单和可选桌面入口。Windows 10 尚未完成真实环境认证。安装器只部署经过复核的脚本与文档，不打包测试脚本，不引入完整桌面运行时。
 
 ```powershell
-powershell -NoProfile -ExecutionPolicy Bypass -File scripts/installer/Build-ReleaseBundle.ps1 -OutputDir "<Beta 输出目录>" -ApiDigest "<目标 tag 的实际 API digest>" -WebDigest "<目标 tag 的实际 Web digest>" -CompileExe
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/installer/Build-ReleaseBundle.ps1 -OutputDir "<Beta 输出目录>" -ApiDigest "<目标 tag 的实际 API digest>" -WebDigest "<目标 tag 的实际 Web digest>" -MirrorRegistry "ccr.ccs.tencentyun.com/augura" -CompileExe
 powershell -NoProfile -ExecutionPolicy Bypass -File scripts/installer/Invoke-InstallerTests.ps1
 ```
 

@@ -948,18 +948,66 @@ function Measure-RegistryEndpoint([string]$RegistryHost) {
     return $result
 }
 
+function Get-ConfiguredImageMirrorMode {
+    param([string]$SearchRoot = $PSScriptRoot)
+
+    if ($env:AUGURA_FORCE_IMAGE_MIRROR -eq '1') { return 'tcr' }
+    if ($env:AUGURA_DISABLE_IMAGE_MIRROR -eq '1') { return 'ghcr' }
+
+    $candidates = @()
+    if ($SearchRoot) { $candidates += (Join-Path $SearchRoot '.augura-mirror.ini') }
+    $cwdPath = (Get-Location).Path
+    if ($cwdPath -and $cwdPath -ne $SearchRoot) {
+        $candidates += (Join-Path $cwdPath '.augura-mirror.ini')
+    }
+
+    foreach ($iniPath in $candidates) {
+        if (-not (Test-Path -LiteralPath $iniPath -PathType Leaf)) { continue }
+        $lines = Get-Content -LiteralPath $iniPath -Encoding UTF8 -ErrorAction SilentlyContinue
+        foreach ($line in $lines) {
+            if ($line -match '^\s*mode\s*=\s*(auto|tcr|ghcr)\s*$') {
+                return $Matches[1].ToLowerInvariant()
+            }
+        }
+    }
+    return 'auto'
+}
+
+function Test-ChinaNetworkPreference {
+    param(
+        [string]$TimeZoneId = [System.TimeZoneInfo]::Local.Id,
+        [string]$UICultureName = [System.Globalization.CultureInfo]::CurrentUICulture.Name,
+        [string]$RegionCode = [System.Globalization.RegionInfo]::CurrentRegion.TwoLetterISORegionName
+    )
+
+    if ($TimeZoneId -eq 'China Standard Time') { return $true }
+    if ($UICultureName -match '^(?i)zh-(CN|Hans)') { return $true }
+    if ($RegionCode -eq 'CN') { return $true }
+    return $false
+}
+
 function Select-GhcrMirrorPreference {
-    if ($env:AUGURA_FORCE_IMAGE_MIRROR -eq '1') { return $true }
-    if ($env:AUGURA_DISABLE_IMAGE_MIRROR -eq '1') { return $false }
-    Info '首次拉取前检测 GHCR 直连与镜像站响应，避免在不可用网络上重复等待...'
-    $direct = Measure-RegistryEndpoint -RegistryHost 'ghcr.io'
+    $mode = Get-ConfiguredImageMirrorMode
+    if ($mode -eq 'tcr') {
+        Info "已配置优先使用国内镜像源：$ImageMirror。"
+        return $true
+    }
+    if ($mode -eq 'ghcr') { return $false }
+
     $mirror = Measure-RegistryEndpoint -RegistryHost $ImageMirror
     if (-not $mirror.Reachable) { return $false }
+    if (Test-ChinaNetworkPreference) {
+        Info "检测到中国时区/中文系统且 $ImageMirror 可达，默认优先使用国内镜像源。"
+        return $true
+    }
+
+    Info '首次拉取前检测 GHCR 直连与镜像站响应，避免在不可用网络上重复等待...'
+    $direct = Measure-RegistryEndpoint -RegistryHost 'ghcr.io'
     if (-not $direct.Reachable) {
         Info "GHCR 直连不可用，将优先使用镜像站 $ImageMirror。"
         return $true
     }
-    $directSlow = $direct.Seconds -gt 2.0 -and $direct.Seconds -gt ($mirror.Seconds * 1.5)
+    $directSlow = $direct.Seconds -gt 0.8 -and $direct.Seconds -gt ($mirror.Seconds * 1.5)
     Info ("GHCR 测速：直连 {0:N2}s，镜像站 {1:N2}s。" -f $direct.Seconds, $mirror.Seconds)
     if ($directSlow) {
         Info "直连明显较慢，将优先使用镜像站 $ImageMirror。"
@@ -969,14 +1017,26 @@ function Select-GhcrMirrorPreference {
 }
 
 function Select-ReleaseCandidatePreference {
-    if ($env:AUGURA_FORCE_IMAGE_MIRROR -eq '1') { return $true }
-    if ($env:AUGURA_DISABLE_IMAGE_MIRROR -eq '1') { return $false }
+    $mode = Get-ConfiguredImageMirrorMode
+    if ($mode -eq 'tcr') {
+        Info '已配置优先使用国内加速源（腾讯云 TCR）。'
+        return $true
+    }
+    if ($mode -eq 'ghcr') {
+        Info '已配置优先使用官方镜像源：ghcr.io。'
+        return $false
+    }
     if ($ReleaseImageEntries.Count -ne 5 -or @($ReleaseImageEntries | Where-Object { @($_.candidates).Count -lt 3 }).Count -gt 0) { return $false }
     $mirrorHost = ([uri]("https://" + $ReleaseImageEntries[0].candidates[1])).Host
-    $direct = Measure-RegistryEndpoint -RegistryHost 'ghcr.io'
     $mirror = Measure-RegistryEndpoint -RegistryHost $mirrorHost
     if (-not $mirror.Reachable) { return $false }
-    if (-not $direct.Reachable -or ($direct.Seconds -gt 2.0 -and $direct.Seconds -gt ($mirror.Seconds * 1.5))) {
+    if (Test-ChinaNetworkPreference) {
+        Info "检测到中国时区/中文系统且 $mirrorHost 可达，默认优先使用腾讯云加速源（失败时自动回退官方源）。"
+        return $true
+    }
+
+    $direct = Measure-RegistryEndpoint -RegistryHost 'ghcr.io'
+    if (-not $direct.Reachable -or ($direct.Seconds -gt 0.8 -and $direct.Seconds -gt ($mirror.Seconds * 1.5))) {
         Info "官方镜像源直连不可用或较慢，将优先使用发行清单中的备用 Registry：$mirrorHost。"
         return $true
     }

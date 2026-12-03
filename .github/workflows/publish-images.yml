@@ -35,6 +35,9 @@ jobs:
           context: .
           file: infra/docker/api.Dockerfile
           push: true
+          # TCR 个人版复制默认 attestation-manifest 时可能触发协议错误。
+          # 发布主程序镜像即可，不生成额外的 provenance 附件。
+          provenance: false
           tags: |
             ghcr.io/augura-os/augura-api:${{ github.ref_name }}
             ghcr.io/augura-os/augura-api:latest
@@ -45,6 +48,9 @@ jobs:
           context: .
           file: infra/docker/web.Dockerfile
           push: true
+          # TCR 个人版复制默认 attestation-manifest 时可能触发协议错误。
+          # 发布主程序镜像即可，不生成额外的 provenance 附件。
+          provenance: false
           tags: |
             ghcr.io/augura-os/augura-web:${{ github.ref_name }}
             ghcr.io/augura-os/augura-web:latest

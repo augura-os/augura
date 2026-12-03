@@ -225,6 +225,13 @@ try {
         Invoke-Expression $MeasureDef
         Invoke-Expression $PreferenceDef
         function Info($Message) { Write-Host $Message }
+        function Warn($Message) { Write-Host $Message }
+        function Get-ConfiguredImageMirrorMode {
+            if ($env:AUGURA_FORCE_IMAGE_MIRROR -eq '1') { return 'tcr' }
+            if ($env:AUGURA_DISABLE_IMAGE_MIRROR -eq '1') { return 'ghcr' }
+            return 'auto'
+        }
+        function Test-ChinaNetworkPreference { return $false }
         function Measure-RegistryEndpoint([string]$RegistryHost) {
             if ($RegistryHost -eq 'ghcr.io') {
                 return [PSCustomObject]@{ Host = $RegistryHost; Reachable = $script:DirectReachable; Seconds = $script:DirectSeconds }
@@ -265,7 +272,7 @@ $candidateTestDir = Join-Path ([System.IO.Path]::GetTempPath()) ('augura-candida
 Push-Location $candidateTestDir
 try {
     $candidateSandbox = {
-        param([string]$FnDef, [bool]$WrongDigest)
+        param([string]$FnDef, [bool]$WrongDigest, [bool]$FailMirror = $false)
         $script:Pulls = @()
         function Info($m) {}
         function Warn($m) {}
@@ -275,7 +282,8 @@ try {
             $global:LASTEXITCODE = 0
             if ($args[0] -eq 'pull') {
                 $script:Pulls += $args[1]
-                if ($args[1] -like 'ghcr.io/*') { $global:LASTEXITCODE = 1 }
+                if ($args[1] -like 'ghcr.io/*' -and -not $FailMirror) { $global:LASTEXITCODE = 1 }
+                if ($args[1] -like 'ccr.ccs.tencentyun.com/*' -and $FailMirror) { $global:LASTEXITCODE = 1 }
                 return
             }
             if ($WrongDigest) { return '["ccr.ccs.tencentyun.com/augura/api@sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"]' }
@@ -289,7 +297,7 @@ try {
         })
         Invoke-Expression $FnDef
         $result = Install-ImagesViaReleaseCandidates -PreferMirror $true
-        return @($result, ($script:Pulls -notcontains 'ghcr.io/augura-os/augura-api:v0.14.1@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'))
+        return @($result, ($script:Pulls -notcontains 'ghcr.io/augura-os/augura-api:v0.14.1@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'), ($script:Pulls -join '|'))
     }
     $candidateResult = & $candidateSandbox $candidateFnAst.Extent.Text $false
     Assert-True ($candidateResult[0] -eq $true -and $candidateResult[1] -eq $true) "Candidate installer must use full TCR namespace paths for all services: $($candidateResult | ConvertTo-Json -Compress)"
@@ -298,6 +306,9 @@ try {
         Assert-True ($candidateYml -match "(?m)^  ${service}:") "Candidate override must include $service"
     }
     Assert-True ((& $candidateSandbox $candidateFnAst.Extent.Text $true)[0] -eq $false) 'Wrong candidate digest must be rejected'
+    $fallbackResult = & $candidateSandbox $candidateFnAst.Extent.Text $false $true
+    Assert-True ($fallbackResult[0] -eq $true) 'TCR pull failure must fall back to the official source'
+    Assert-True ($fallbackResult[2].StartsWith('ccr.ccs.tencentyun.com/') -and $fallbackResult[2].Contains('ghcr.io/')) 'Fallback test must attempt TCR first and then GHCR'
 } finally {
     Pop-Location
     Remove-Item -LiteralPath $candidateTestDir -Recurse -Force -ErrorAction SilentlyContinue
@@ -393,6 +404,71 @@ Assert-True ($releaseBuildText -match "from_versions = @\('v0\.12\.0', 'v0\.12\.
 Assert-True ($releaseBuildText -notmatch "ApiDigest\s*=\s*'sha256:") 'API digest must be supplied explicitly'
 Assert-True ($releaseBuildText -notmatch "WebDigest\s*=\s*'sha256:") 'Web digest must be supplied explicitly'
 Assert-True ($releaseBuildText -match 'MirrorRegistry' -and $releaseBuildText -match 'candidates = @\(Get-ImageCandidates') 'Release builder must emit full registry candidates'
+
+# 3n. China timezone/locale priority and Inno Setup mirror wizard selection.
+Assert-True ($setupIssText -match 'Name:\s*"mirror_auto".*Flags:\s*exclusive') 'Augura-Setup.iss must provide mirror_auto radio task'
+Assert-True ($setupIssText -match 'Name:\s*"mirror_tcr".*Flags:\s*exclusive unchecked') 'Augura-Setup.iss must provide mirror_tcr radio task'
+Assert-True ($setupIssText -match 'Name:\s*"mirror_ghcr".*Flags:\s*exclusive unchecked') 'Augura-Setup.iss must provide mirror_ghcr radio task'
+Assert-True ($setupIssText -match 'Filename:\s*"\{app\}\\\.augura-mirror\.ini".*String:\s*"tcr";\s*Tasks:\s*mirror_tcr') 'Augura-Setup.iss must persist mirror_tcr to .augura-mirror.ini'
+
+$installScriptAst = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $ProjectRoot 'install.ps1'), [ref]$null, [ref]$null)
+$targetFnNames = @('Get-ConfiguredImageMirrorMode', 'Test-ChinaNetworkPreference', 'Select-ReleaseCandidatePreference')
+$fnDefs = @{}
+foreach ($fnAst in $installScriptAst.FindAll({ param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] }, $true)) {
+    if ($targetFnNames -contains $fnAst.Name) {
+        $fnDefs[$fnAst.Name] = $fnAst.Extent.Text
+    }
+}
+Assert-True ($fnDefs.Count -eq 3) 'install.ps1 must define Get-ConfiguredImageMirrorMode, Test-ChinaNetworkPreference, and Select-ReleaseCandidatePreference'
+
+$mirrorTestDir = Join-Path ([System.IO.Path]::GetTempPath()) ('augura-mirror-test-' + [guid]::NewGuid().ToString('N'))
+[void](New-Item -ItemType Directory -Force -Path $mirrorTestDir)
+try {
+    & {
+        . ([ScriptBlock]::Create(($fnDefs.Values -join "`n")))
+
+        Assert-True (Test-ChinaNetworkPreference -TimeZoneId 'China Standard Time' -UICultureName 'en-US' -RegionCode 'US') 'China Standard Time must trigger China preference'
+        Assert-True (Test-ChinaNetworkPreference -TimeZoneId 'Pacific Standard Time' -UICultureName 'zh-CN' -RegionCode 'US') 'zh-CN UI culture must trigger China preference'
+        Assert-True (Test-ChinaNetworkPreference -TimeZoneId 'Pacific Standard Time' -UICultureName 'en-US' -RegionCode 'CN') 'CN region must trigger China preference'
+        Assert-True (-not (Test-ChinaNetworkPreference -TimeZoneId 'Pacific Standard Time' -UICultureName 'en-US' -RegionCode 'US')) 'Non-China locale/timezone must not trigger China preference'
+
+        Set-Content -LiteralPath (Join-Path $mirrorTestDir '.augura-mirror.ini') -Value "[mirror]`r`nmode=tcr" -Encoding UTF8
+        Assert-True ((Get-ConfiguredImageMirrorMode -SearchRoot $mirrorTestDir) -eq 'tcr') 'INI mode=tcr must be read'
+
+        Set-Content -LiteralPath (Join-Path $mirrorTestDir '.augura-mirror.ini') -Value "[mirror]`r`nmode=ghcr" -Encoding UTF8
+        Assert-True ((Get-ConfiguredImageMirrorMode -SearchRoot $mirrorTestDir) -eq 'ghcr') 'INI mode=ghcr must be read'
+
+        $env:AUGURA_FORCE_IMAGE_MIRROR = '1'
+        Assert-True ((Get-ConfiguredImageMirrorMode -SearchRoot $mirrorTestDir) -eq 'tcr') 'AUGURA_FORCE_IMAGE_MIRROR=1 must override INI'
+        Remove-Item Env:AUGURA_FORCE_IMAGE_MIRROR -ErrorAction SilentlyContinue
+
+        $env:AUGURA_DISABLE_IMAGE_MIRROR = '1'
+        Set-Content -LiteralPath (Join-Path $mirrorTestDir '.augura-mirror.ini') -Value "[mirror]`r`nmode=tcr" -Encoding UTF8
+        Assert-True ((Get-ConfiguredImageMirrorMode -SearchRoot $mirrorTestDir) -eq 'ghcr') 'AUGURA_DISABLE_IMAGE_MIRROR=1 must override INI'
+        Remove-Item Env:AUGURA_DISABLE_IMAGE_MIRROR -ErrorAction SilentlyContinue
+    }
+
+    & {
+        . ([ScriptBlock]::Create($fnDefs['Select-ReleaseCandidatePreference']))
+        $dummyDigest = '0' * 64
+        $ReleaseImageEntries = @(1..5 | ForEach-Object { [PSCustomObject]@{ candidates = @("ghcr.io/a/b@sha256:$dummyDigest", "ccr.ccs.tencentyun.com/augura/b@sha256:$dummyDigest", "ghcr.nju.edu.cn/a/b@sha256:$dummyDigest") } })
+        function Info([string]$m) {}
+        function Warn([string]$m) {}
+        function Measure-RegistryEndpoint([string]$RegistryHost) {
+            if ($RegistryHost -eq 'ghcr.io') { return [PSCustomObject]@{ Host = $RegistryHost; Reachable = $true; Seconds = 0.2 } }
+            return [PSCustomObject]@{ Host = $RegistryHost; Reachable = $true; Seconds = 0.15 }
+        }
+        function Test-ChinaNetworkPreference { return $true }
+        function Get-ConfiguredImageMirrorMode { return 'auto' }
+        Assert-True (Select-ReleaseCandidatePreference) 'China auto mode must prefer TCR even when ghcr.io handshake is 0.2s'
+
+        . ([ScriptBlock]::Create($preferenceFnAst.Extent.Text))
+        $ImageMirror = 'ccr.ccs.tencentyun.com'
+        Assert-True (Select-GhcrMirrorPreference) 'Legacy releases must also prefer a reachable domestic mirror for China users'
+    }
+} finally {
+    Remove-Item -LiteralPath $mirrorTestDir -Recurse -Force -ErrorAction SilentlyContinue
+}
 
 Write-Host '[OK] 3. Unit tests (SetupCommon, Hypervisor/WMI, Win10, WSL parser, 44-01/02/03/04, Launcher details, release metadata) passed'
 

@@ -66,7 +66,18 @@ Name: "{autoprograms}\Augura"; Filename: "{app}\scripts\launcher\AuguraLauncher.
 Name: "{autodesktop}\Augura"; Filename: "{app}\scripts\launcher\AuguraLauncher.cmd"; WorkingDir: "{app}"; Tasks: desktopicon
 
 [Tasks]
+Name: "mirror_auto"; Description: "自动选择（中国时区/中文系统默认优先腾讯云加速）"; GroupDescription: "镜像下载源："; Flags: exclusive
+Name: "mirror_tcr"; Description: "强制优先腾讯云加速（适合国内网络或挂代理拉取仍慢）"; GroupDescription: "镜像下载源："; Flags: exclusive unchecked
+Name: "mirror_ghcr"; Description: "强制优先官方源 GitHub GHCR（适合海外高速网络）"; GroupDescription: "镜像下载源："; Flags: exclusive unchecked
 Name: "desktopicon"; Description: "在桌面创建快捷方式"; GroupDescription: "快捷方式："; Flags: unchecked
+
+[INI]
+Filename: "{app}\.augura-mirror.ini"; Section: "mirror"; Key: "mode"; String: "auto"; Tasks: mirror_auto
+Filename: "{app}\.augura-mirror.ini"; Section: "mirror"; Key: "mode"; String: "tcr"; Tasks: mirror_tcr
+Filename: "{app}\.augura-mirror.ini"; Section: "mirror"; Key: "mode"; String: "ghcr"; Tasks: mirror_ghcr
+
+[UninstallDelete]
+Type: files; Name: "{app}\.augura-mirror.ini"
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"

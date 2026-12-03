@@ -48,3 +48,30 @@ jobs:
           tags: |
             ghcr.io/augura-os/augura-web:${{ github.ref_name }}
             ghcr.io/augura-os/augura-web:latest
+
+  sync-tcr:
+    needs: docker
+    if: vars.TCR_MIRROR_REGISTRY != ''
+    runs-on: ubuntu-latest
+    env:
+      TCR_MIRROR_REGISTRY: ${{ vars.TCR_MIRROR_REGISTRY }}
+    steps:
+      - name: Login to TCR
+        run: |
+          echo "${{ secrets.TCR_PASSWORD }}" | docker login "${TCR_MIRROR_REGISTRY%%/*}" \
+            --username "${{ secrets.TCR_USERNAME }}" --password-stdin
+
+      - name: Copy API/Web to TCR and verify manifest digests
+        run: |
+          set -euo pipefail
+          for image in augura-api augura-web; do
+            official="ghcr.io/augura-os/${image}:${GITHUB_REF_NAME}"
+            mirror="${TCR_MIRROR_REGISTRY}/${image}:${GITHUB_REF_NAME}"
+            docker buildx imagetools create -t "$mirror" "$official"
+            official_digest="$(docker buildx imagetools inspect "$official" | awk '/^Digest:/ {print $2; exit}')"
+            mirror_digest="$(docker buildx imagetools inspect "$mirror" | awk '/^Digest:/ {print $2; exit}')"
+            if [ -z "$official_digest" ] || [ "$official_digest" != "$mirror_digest" ]; then
+              echo "Digest mismatch for $image: $official_digest != $mirror_digest" >&2
+              exit 1
+            fi
+          done

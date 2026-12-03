@@ -30,7 +30,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/installer/Build-Rele
 - Variables：`TCR_MIRROR_REGISTRY`，值为完整 Registry + namespace，例如 `ccr.ccs.tencentyun.com/augura`。
 - Secrets：`TCR_USERNAME`、`TCR_PASSWORD`，使用可轮换的 Registry 专用凭证。
 
-配置后，`sync-tcr` 会在 GHCR 发布成功时复制 API/Web 并比较 manifest digest。未配置变量时该任务跳过。发布含 TCR 候选的版本前，必须确认任务实际执行成功，并在退出 Registry 登录后验证匿名拉取；不得把跳过的同步任务视为完成。
+配置后，`sync-tcr` 会在 GHCR 发布成功时复制 API/Web 并比较 manifest digest。发布镜像关闭 `docker/build-push-action` 默认 provenance 附件，避免 TCR 个人版复制 attestation-manifest 时出现协议错误。未配置变量时该任务跳过。发布含 TCR 候选的版本前，必须确认任务实际执行成功，并在退出 Registry 登录后验证匿名拉取；不得把跳过的同步任务视为完成。
 
 ## Beta 包验证
 

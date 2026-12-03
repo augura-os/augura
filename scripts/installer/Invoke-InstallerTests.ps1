@@ -397,10 +397,10 @@ Assert-True ($detailMessage.Contains('retry endpoint') -and -not $detailMessage.
 $appVersionText = [System.IO.File]::ReadAllText((Join-Path $ProjectRoot 'apps/api/app/version.py'), [System.Text.Encoding]::UTF8)
 $setupIssText = [System.IO.File]::ReadAllText((Join-Path $ProjectRoot 'scripts/installer/Augura-Setup.iss'), [System.Text.Encoding]::UTF8)
 $releaseBuildText = [System.IO.File]::ReadAllText((Join-Path $ProjectRoot 'scripts/installer/Build-ReleaseBundle.ps1'), [System.Text.Encoding]::UTF8)
-Assert-True ($appVersionText -match 'APP_VERSION = "0\.14\.1"') 'APP_VERSION must be 0.14.1'
-Assert-True ($setupIssText -notmatch '0\.14\.0') 'Inno Setup defaults must not retain v0.14.0'
+Assert-True ($appVersionText -match 'APP_VERSION = "0\.14\.2"') 'APP_VERSION must be 0.14.2'
+Assert-True ($setupIssText -notmatch '0\.14\.1') 'Inno Setup defaults must not retain v0.14.1'
 Assert-True ($releaseBuildText -match "AlembicHead = '0027_auto_merge_dna_snapshot'") 'Release Alembic head must match 0027'
-Assert-True ($releaseBuildText -match "from_versions = @\('v0\.12\.0', 'v0\.12\.1', 'v0\.13\.0', 'v0\.14\.0'") 'v0.14.0 must be an authenticated upgrade source'
+Assert-True ($releaseBuildText -match "from_versions = @\('v0\.12\.0', 'v0\.12\.1', 'v0\.13\.0', 'v0\.14\.0', 'v0\.14\.1'") 'v0.14.0 and v0.14.1 must be authenticated upgrade sources'
 Assert-True ($releaseBuildText -notmatch "ApiDigest\s*=\s*'sha256:") 'API digest must be supplied explicitly'
 Assert-True ($releaseBuildText -notmatch "WebDigest\s*=\s*'sha256:") 'Web digest must be supplied explicitly'
 Assert-True ($releaseBuildText -match 'MirrorRegistry' -and $releaseBuildText -match 'candidates = @\(Get-ImageCandidates') 'Release builder must emit full registry candidates'

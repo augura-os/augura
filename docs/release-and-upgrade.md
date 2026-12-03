@@ -25,6 +25,13 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/installer/Build-Rele
 
 `.github/workflows/publish-images.yml` 只在真实 tag 推送后构建并发布 API/Web 镜像。工作流不会生成或公开完整安装候选包；维护者必须在工作流成功后读取实际镜像 digest，再运行 `scripts/installer/Build-ReleaseBundle.ps1` 生成候选包并上传 GitHub Release。
 
+如需自动同步 TCR，在仓库 Settings → Secrets and variables → Actions 中配置：
+
+- Variables：`TCR_MIRROR_REGISTRY`，值为完整 Registry + namespace，例如 `ccr.ccs.tencentyun.com/augura`。
+- Secrets：`TCR_USERNAME`、`TCR_PASSWORD`，使用可轮换的 Registry 专用凭证。
+
+配置后，`sync-tcr` 会在 GHCR 发布成功时复制 API/Web 并比较 manifest digest。未配置变量时该任务跳过。发布含 TCR 候选的版本前，必须确认任务实际执行成功，并在退出 Registry 登录后验证匿名拉取；不得把跳过的同步任务视为完成。
+
 ## Beta 包验证
 
 ```powershell

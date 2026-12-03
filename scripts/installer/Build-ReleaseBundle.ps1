@@ -159,9 +159,9 @@ try {
         generated_at = [DateTime]::UtcNow.ToString('o')
         alembic_head = $AlembicHead
         upgrade = [ordered]@{
-            from_versions = @('v0.12.0', 'v0.12.1', 'v0.13.0', 'v0.14.0', 'legacy-unversioned')
+            from_versions = @('v0.12.0', 'v0.12.1', 'v0.13.0', 'v0.14.0', 'v0.14.1', 'legacy-unversioned')
             requires_full_backup = $true
-            database_rollback = 'v0.14.0: alembic downgrade 0026; older: restore-required'
+            database_rollback = 'v0.14.1: no schema change; v0.14.0: alembic downgrade 0026; older: restore-required'
         }
         signing = [ordered]@{
             installer_required_for_public_release = $false

@@ -101,7 +101,7 @@ jobs:
             official="ghcr.io/augura-os/${image}:${RELEASE_TAG}"
             mirror="${TCR_MIRROR_REGISTRY}/${image}:${RELEASE_TAG}"
             for attempt in 1 2 3; do
-              if crane copy "$official" "$mirror"; then
+              if crane copy -j 1 "$official" "$mirror"; then
                 break
               fi
               if [ "$attempt" -eq 3 ]; then

@@ -32,6 +32,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/installer/Build-Rele
 
 配置后，`sync-tcr` 会在 GHCR 发布成功时复制 API/Web 并比较 manifest digest。发布镜像关闭 `docker/build-push-action` 默认 provenance 附件，避免 TCR 个人版复制 attestation-manifest 时出现协议错误。未配置变量时该任务跳过。发布含 TCR 候选的版本前，必须确认任务实际执行成功，并在退出 Registry 登录后验证匿名拉取；不得把跳过的同步任务视为完成。
 
+`rerun --failed` 可能继续复用旧工作流定义。若需要用最新配置重建一个已存在的 tag，请在 Actions 的 Publish images 中选择 Run workflow，并显式填写 `release_tag`，例如 `v0.14.2`；这会基于最新工作流执行，不移动 tag 或覆盖 Release 资产。
+
+
 ## Beta 包验证
 
 ```powershell

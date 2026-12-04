@@ -7,16 +7,27 @@ name: Publish images
 on:
   push:
     tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: 'Existing release tag to build, for example v0.14.2'
+        required: true
+        type: string
 
 permissions:
   contents: read
   packages: write
+
+env:
+  RELEASE_TAG: ${{ inputs.release_tag || github.ref_name }}
 
 jobs:
   docker:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.release_tag || github.ref }}
 
       - name: Swap in OSS placeholder ip_pack
         run: cp ip_pack/oss_ip_pack.py apps/api/app/services/ip_pack.py
@@ -39,7 +50,7 @@ jobs:
           # 发布主程序镜像即可，不生成额外的 provenance 附件。
           provenance: false
           tags: |
-            ghcr.io/augura-os/augura-api:${{ github.ref_name }}
+            ghcr.io/augura-os/augura-api:${{ env.RELEASE_TAG }}
             ghcr.io/augura-os/augura-api:latest
 
       - name: Build & push web
@@ -52,7 +63,7 @@ jobs:
           # 发布主程序镜像即可，不生成额外的 provenance 附件。
           provenance: false
           tags: |
-            ghcr.io/augura-os/augura-web:${{ github.ref_name }}
+            ghcr.io/augura-os/augura-web:${{ env.RELEASE_TAG }}
             ghcr.io/augura-os/augura-web:latest
 
   sync-tcr:
@@ -71,8 +82,8 @@ jobs:
         run: |
           set -euo pipefail
           for image in augura-api augura-web; do
-            official="ghcr.io/augura-os/${image}:${GITHUB_REF_NAME}"
-            mirror="${TCR_MIRROR_REGISTRY}/${image}:${GITHUB_REF_NAME}"
+            official="ghcr.io/augura-os/${image}:${RELEASE_TAG}"
+            mirror="${TCR_MIRROR_REGISTRY}/${image}:${RELEASE_TAG}"
             docker buildx imagetools create -t "$mirror" "$official"
             official_digest="$(docker buildx imagetools inspect "$official" | awk '/^Digest:/ {print $2; exit}')"
             mirror_digest="$(docker buildx imagetools inspect "$mirror" | awk '/^Digest:/ {print $2; exit}')"

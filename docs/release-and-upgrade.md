@@ -34,6 +34,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -File scripts/installer/Build-Rele
 
 `rerun --failed` 可能继续复用旧工作流定义。若需要用最新配置重建一个已存在的 tag，请在 Actions 的 Publish images 中选择 Run workflow，并显式填写 `release_tag`，例如 `v0.14.2`；这会基于最新工作流执行，不移动 tag 或覆盖 Release 资产。
 
+TCR 同步使用 `crane copy -j 1` 进行单并发注册表分块上传，降低大层并行流对目标 Registry 的压力，最多重试 3 次，并以 `crane digest` 比较源和目标。crane 二进制按固定版本下载并执行 SHA256 校验，避免只替换复制工具却放松供应链校验。单并发只能降低失败概率，不能替代 Registry 与网络链路的实际验证。
+
+
 
 ## Beta 包验证
 

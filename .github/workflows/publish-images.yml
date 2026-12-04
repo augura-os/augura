@@ -73,20 +73,45 @@ jobs:
     env:
       TCR_MIRROR_REGISTRY: ${{ vars.TCR_MIRROR_REGISTRY }}
     steps:
+      - name: Install crane with checksum verification
+        run: |
+          set -euo pipefail
+          version="0.20.2"
+          base="https://github.com/google/go-containerregistry/releases/download/v${version}"
+          curl -fsSLo crane.tar.gz "${base}/go-containerregistry_Linux_x86_64.tar.gz"
+          curl -fsSLo checksums.txt "${base}/checksums.txt"
+          expected="$(awk '/go-containerregistry_Linux_x86_64.tar.gz$/ {print $1; exit}' checksums.txt)"
+          if [ -z "$expected" ]; then
+            echo "Could not find crane checksum" >&2
+            exit 1
+          fi
+          echo "$expected  crane.tar.gz" | sha256sum -c -
+          tar -xzf crane.tar.gz crane
+          sudo mv crane /usr/local/bin/crane
+
       - name: Login to TCR
         run: |
           echo "${{ secrets.TCR_PASSWORD }}" | docker login "${TCR_MIRROR_REGISTRY%%/*}" \
             --username "${{ secrets.TCR_USERNAME }}" --password-stdin
 
-      - name: Copy API/Web to TCR and verify manifest digests
+      - name: Copy API/Web to TCR with bounded retries and verify digests
         run: |
           set -euo pipefail
           for image in augura-api augura-web; do
             official="ghcr.io/augura-os/${image}:${RELEASE_TAG}"
             mirror="${TCR_MIRROR_REGISTRY}/${image}:${RELEASE_TAG}"
-            docker buildx imagetools create -t "$mirror" "$official"
-            official_digest="$(docker buildx imagetools inspect "$official" | awk '/^Digest:/ {print $2; exit}')"
-            mirror_digest="$(docker buildx imagetools inspect "$mirror" | awk '/^Digest:/ {print $2; exit}')"
+            for attempt in 1 2 3; do
+              if crane copy "$official" "$mirror"; then
+                break
+              fi
+              if [ "$attempt" -eq 3 ]; then
+                echo "Failed to copy $image after 3 attempts" >&2
+                exit 1
+              fi
+              sleep 10
+            done
+            official_digest="$(crane digest "$official")"
+            mirror_digest="$(crane digest "$mirror")"
             if [ -z "$official_digest" ] || [ "$official_digest" != "$mirror_digest" ]; then
               echo "Digest mismatch for $image: $official_digest != $mirror_digest" >&2
               exit 1
